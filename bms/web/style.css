@@ -43,3 +43,11 @@ td,th{padding:10px;border-bottom:1px solid var(--line);white-space:nowrap}
 .sign-in form{display:grid}
 #notice:not(:empty){position:fixed;bottom:18px;right:18px;max-width:min(95vw,460px);background:#15323b;color:white;border-radius:9px;padding:12px 16px;z-index:1}
 @media(max-width:640px){.shell{grid-template-columns:1fr}aside{padding:12px;gap:10px}aside nav{display:flex;flex-wrap:wrap}.brand{font-size:1.1rem}.brand br{display:none}.brand br:after{content:" "} .account{display:flex;align-items:center;gap:14px}}
+.auth-page{max-width:820px;margin:auto}
+.auth-page form{display:grid;justify-items:start;border:1px solid var(--line);background:white;border-radius:12px;padding:16px;margin-bottom:16px}
+.auth-page form>div,.auth-page label{width:min(100%,440px)}
+.auth-page button{border:1px solid #b8ccca;background:white;color:#173a3d;border-radius:7px;padding:7px 12px}
+.auth-page button[type=submit]{background:var(--accent);color:white}
+.auth-page nav a,.account a{margin-right:10px;color:inherit}
+.auth-page details{padding:12px;border-bottom:1px solid var(--line)}
+.auth-page textarea{width:100%}

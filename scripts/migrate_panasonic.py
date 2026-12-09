@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Import a standalone Panasonic portal into one existing BMS Panasonic asset."""
+"""Import a standalone Panasonic portal into a new or existing BMS Panasonic asset."""
 import argparse
 from contextlib import closing
 import hashlib
@@ -53,83 +53,106 @@ def source_data(args):
             raise MigrationError("Invalid Panasonic settings record")
         return data
 
-    mapping = json.loads(args.email_map.read_text()) if args.email_map else {}
-    if not isinstance(mapping, dict) or any(not isinstance(email, str) for email in mapping.values()):
-        raise MigrationError("The email map must be a JSON object mapping usernames to email addresses")
-
-    accounts, used, emails, errors = [], set(), set(), []
+    accounts = []
+    passkeys_omitted = 0
     with closing(sqlite3.connect(args.panasonic_db.resolve().as_uri() + "?mode=ro", uri=True)) as source:
         source.execute("BEGIN")
-        for old_id, username, password, raw_settings in source.execute(
+
+        def singleton(table):
+            exists = source.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone()
+            row = source.execute(f"SELECT data FROM {table} WHERE id=1").fetchone() if exists else None
+            return decrypt(row[0]) if row else None
+
+        for account_id, username, password, raw_settings in source.execute(
                 "SELECT id,username,password,settings FROM accounts ORDER BY username"):
-            settings = {} if raw_settings == "{}" else decrypt(raw_settings)
-            verified = settings.get("emails", [])
-            email = mapping.get(username)
-            if email is not None:
-                used.add(username)
-            elif isinstance(verified, list) and len(verified) == 1:
-                email = verified[0]
-            if not isinstance(email, str) or len(email) > 254 or not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
-                errors.append(f"{username}: supply a valid email in --email-map")
-                continue
-            email = email.lower()
-            if email in emails:
-                errors.append(f"{username}: the destination email is already mapped from another account")
-            emails.add(email)
+            if not re.fullmatch(r"[0-9a-f]{32}", account_id or "") or not re.fullmatch(
+                    r"[a-z0-9][a-z0-9_.-]{0,63}", username or ""):
+                raise MigrationError("Invalid Panasonic account identity")
             if not re.fullmatch(r"[0-9a-f]{32}:[0-9a-f]{128}", password or ""):
-                errors.append(f"{username}: unsupported password hash")
-            if any(settings.get(method) for method in ("passkey", "totp", "email")) and not args.allow_password_only:
-                errors.append(f"{username}: uses MFA. Review --allow-password-only before importing")
-            user_id = uuid.uuid5(uuid.NAMESPACE_URL, f"bms:panasonic:{old_id}:{username}").hex
-            accounts.append((user_id, username, email, password))
-        exists = source.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='esp32'").fetchone()
-        row = source.execute("SELECT data FROM esp32 WHERE id=1").fetchone() if exists else None
-        token = decrypt(row[0]).get("token") if row else config.get("CZ25_DEVICE_TOKEN", "")
+                raise MigrationError(f"{username}: unsupported password hash")
+            settings = {} if raw_settings == "{}" else decrypt(raw_settings)
+            passkeys_omitted += bool(settings.get("passkey"))
+            keep = {key: settings[key] for key in ("emails", "email", "totp", "last_step") if key in settings}
+            if keep.get("email") and not keep.get("emails"):
+                raise MigrationError(f"{username}: email MFA has no verified address")
+            accounts.append((account_id, username, password, keep))
+        device = singleton("esp32")
+        token = device.get("token") if device is not None else config.get("CZ25_DEVICE_TOKEN", "")
         if token and (not isinstance(token, str) or not re.fullmatch(r"[0-9a-f]{64}", token)):
-            errors.append("The Panasonic device token is not a supported 64-character hex credential")
-    if mapping.keys() - used:
-        errors.append("The email map contains usernames absent from the Panasonic database")
-    if errors:
-        raise MigrationError("\n".join(errors))
-    return accounts, hashlib.sha256(token.encode()).hexdigest() if token else None
+            raise MigrationError("The Panasonic device token is not a supported 64-character hex credential")
+        smtp = singleton("smtp")
+    return accounts, hashlib.sha256(token.encode()).hexdigest() if token else None, smtp, passkeys_omitted
 
 
-def import_data(args, accounts, token_hash):
+def import_data(args, accounts, token_hash, smtp):
+    from cryptography.fernet import Fernet
+    config = json.loads(args.bms_db.with_name("auth.json").read_text())
+    cipher = Fernet(config["key"].encode())
+
+    def encrypt(data):
+        return cipher.encrypt(json.dumps(data).encode()).decode()
+
     with closing(sqlite3.connect(args.bms_db.resolve().as_uri() + ("?mode=rw" if args.apply else "?mode=ro"),
                                  uri=True, timeout=10)) as target, target:
         target.row_factory = sqlite3.Row
         target.execute("PRAGMA foreign_keys=ON")
         target.execute("BEGIN IMMEDIATE" if args.apply else "BEGIN")
-        asset = target.execute("SELECT kind FROM assets WHERE id=?", (args.asset,)).fetchone()
-        if not asset or asset["kind"] != "panasonic":
-            raise MigrationError("--asset must be the ID of an existing Panasonic asset")
+        asset_name = getattr(args, "create_asset", None)
+        asset_id = args.asset
+        if asset_name is not None:
+            asset_name = asset_name.strip()
+            if not 0 < len(asset_name) <= 120:
+                raise MigrationError("Enter an asset name of up to 120 characters")
+            asset_id = uuid.uuid5(uuid.NAMESPACE_URL, "urn:bms:panasonic-import:asset:" + asset_name).hex
+        asset = target.execute("SELECT kind FROM assets WHERE id=?", (asset_id,)).fetchone()
+        create_asset = asset is None and asset_name is not None
+        if not create_asset and (not asset or asset["kind"] != "panasonic"):
+            raise MigrationError("The destination must be a Panasonic asset")
 
         pending_users = []
-        for user_id, username, email, password in accounts:
-            prior = target.execute("SELECT id,email FROM users WHERE id=? OR email=?", (user_id, email)).fetchall()
+        for user_id, username, password, settings in accounts:
+            prior = target.execute("SELECT id,username FROM accounts WHERE id=? OR username=?", (user_id, username)).fetchall()
             if prior:
-                if len(prior) != 1 or prior[0]["id"] != user_id or prior[0]["email"] != email:
+                if len(prior) != 1 or prior[0]["id"] != user_id or prior[0]["username"] != username:
                     raise MigrationError(f"{username}: destination account already exists with a different identity")
-                # A repeat import preserves password resets and any grant changes.
                 continue
-            pending_users.append((user_id, email, password))
+            pending_users.append((user_id, username, password, settings))
+        existing_smtp = target.execute("SELECT 1 FROM smtp WHERE id=1").fetchone()
+        import_smtp = bool(smtp and not existing_smtp)
+        if not existing_smtp and not import_smtp and any(settings.get("email") for _, _, _, settings in pending_users):
+            raise MigrationError("Configure BMS SMTP before importing accounts with email MFA")
 
         register_device = False
         if token_hash:
             device = target.execute("SELECT asset_id,token FROM devices WHERE asset_id=? OR token=?",
-                                    (args.asset, token_hash)).fetchall()
-            if device and (len(device) != 1 or device[0]["asset_id"] != args.asset or device[0]["token"] != token_hash):
+                                    (asset_id, token_hash)).fetchall()
+            if device and (len(device) != 1 or device[0]["asset_id"] != asset_id or device[0]["token"] != token_hash):
                 raise MigrationError("Device credential conflicts with an existing BMS registration. No token was changed")
             register_device = not device
 
         if args.apply:
-            target.executemany("INSERT INTO users(id,email,password,admin) VALUES(?,?,?,0)", pending_users)
+            if create_asset:
+                organization_id = uuid.uuid5(uuid.NAMESPACE_URL, "urn:bms:panasonic-import:organization").hex
+                location_id = uuid.uuid5(uuid.NAMESPACE_URL, "urn:bms:panasonic-import:location").hex
+                target.execute("INSERT INTO entities VALUES(?,'organization',?,NULL) ON CONFLICT(id) DO NOTHING",
+                               (organization_id, "Imported equipment"))
+                target.execute("INSERT INTO entities VALUES(?,'location',?,?) ON CONFLICT(id) DO NOTHING",
+                               (location_id, "Panasonic imports", organization_id))
+                target.execute("INSERT INTO assets VALUES(?,'panasonic',?,?)", (asset_id, asset_name, location_id))
+            target.executemany("INSERT INTO accounts(id,username,password,settings) VALUES(?,?,?,?)",
+                               ((user_id, username, password, encrypt(settings) if settings else "{}")
+                                for user_id, username, password, settings in pending_users))
             target.executemany("INSERT INTO grants(user_id,scope,scope_id,role) VALUES(?,'asset',?,?)",
-                               ((user_id, args.asset, args.role) for user_id, _, _ in pending_users))
+                               ((user_id, asset_id, args.role) for user_id, _, _, _ in pending_users))
+            if import_smtp:
+                target.execute("INSERT INTO smtp VALUES(1,?)", (encrypt(smtp),))
             if register_device:
                 target.execute("INSERT INTO devices(id,asset_id,token) VALUES(?,?,?)",
-                               (uuid.uuid4().hex, args.asset, token_hash))
-        return len(pending_users), len(accounts) - len(pending_users), register_device
+                               (uuid.uuid4().hex, asset_id, token_hash))
+        if asset_name is not None:
+            status = ("created" if args.apply else "would create") if create_asset else "already exists"
+            print(f"Panasonic asset: {asset_name} ({asset_id}) — {status}.")
+        return len(pending_users), len(accounts) - len(pending_users), register_device, import_smtp
 
 
 def main():
@@ -137,10 +160,10 @@ def main():
     parser.add_argument("--panasonic-db", type=Path, required=True)
     parser.add_argument("--panasonic-env", type=Path, help="Old relay.env containing CZ25_ACCESS_KEY")
     parser.add_argument("--bms-db", type=Path, default=Path("/var/lib/bms/bms.sqlite3"))
-    parser.add_argument("--asset", required=True, help="Destination Panasonic asset ID")
-    parser.add_argument("--email-map", type=Path, help="JSON mapping of Panasonic usernames to BMS email addresses")
+    destination = parser.add_mutually_exclusive_group(required=True)
+    destination.add_argument("--asset", help="Existing destination Panasonic asset ID")
+    destination.add_argument("--create-asset", metavar="NAME", help="Create a Panasonic asset for this relay")
     parser.add_argument("--role", choices=("view", "control"), default="view", help="Access for new users (default: view)")
-    parser.add_argument("--allow-password-only", action="store_true", help="Import MFA-enabled users into password-only BMS sign-in")
     parser.add_argument("--as-user", help="Read the source, then drop root privileges to this OS user before opening BMS")
     parser.add_argument("--apply", action="store_true", help="Write the import. The default is a read-only preview")
     args = parser.parse_args()
@@ -148,7 +171,7 @@ def main():
     try:
         if args.panasonic_db.samefile(args.bms_db):
             raise MigrationError("Source and destination databases must be different files")
-        accounts, token_hash = source_data(args)
+        accounts, token_hash, smtp, omitted = source_data(args)
         if args.as_user:
             if os.geteuid() != 0:
                 raise MigrationError("--as-user requires root to switch OS users")
@@ -163,14 +186,16 @@ def main():
             os.setuid(owner.pw_uid)
         if args.apply and os.geteuid() != args.bms_db.stat().st_uid:
             raise MigrationError("Run --apply as the owner of the destination database or use --as-user")
-        new, existing, register = import_data(args, accounts, token_hash)
-    except (MigrationError, OSError, sqlite3.Error, ValueError) as exc:
+        new, existing, register, import_smtp = import_data(args, accounts, token_hash, smtp)
+    except (MigrationError, OSError, sqlite3.Error, ValueError, ImportError, KeyError) as exc:
         print(f"Migration stopped: {exc}", file=sys.stderr)
         return 1
     print("Applied." if args.apply else "Dry run. No changes written.")
     print(f"New accounts: {new} ({args.role} access to selected asset); already imported: {existing}.")
     token_status = "import" if register else "already registered" if token_hash else "no source token found"
-    print(f"Device credential: {token_status}.")
+    print(f"Device credential: {token_status}. Source passkeys omitted: {omitted}.")
+    if import_smtp:
+        print("Panasonic SMTP credentials selected for migration.")
     return 0
 
 

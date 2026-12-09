@@ -75,16 +75,7 @@ function form(fields, caption, callback) {
 
 function signIn() {
   account = null;
-  app.replaceChildren(h("main", {class: "sign-in"}, panel(
-    portal === "admin" ? "System administration" : "Building Management",
-    form([field("Email", input("email", "email", {autocomplete: "username"})),
-          field("Password", input("password", "password", {autocomplete: "current-password"}))], "Sign in",
-    async values => {
-      await api("login", values);
-      await enter();
-      message("");
-    })
-  )));
+  location.replace("/login");
 }
 
 async function enter() {
@@ -115,9 +106,14 @@ function render() {
   app.replaceChildren(h("div", {class: "shell"},
     h("aside", {}, h("div", {class: "brand"}, "Building", h("br"), "Management"),
       h("nav", {"aria-label": "Main navigation"}, sidebar),
-      h("div", {class: "account"}, h("span", {}, account.email),
+      h("div", {class: "account"}, h("span", {}, account.username),
+        portal === "user" ? h("a", {href: "/account"}, "Account security") : null,
         button("Sign out", async () => {
-          try { await api("logout", {}); signIn(); } catch (error) { message(error.message); }
+          try { const response = await fetch("/access/logout", {
+            method: "POST", headers: {"Content-Type": "application/json"}, body: "{}"
+          });
+          if (!response.ok) throw new Error("Sign-out failed");
+          signIn(); } catch (error) { message(error.message); }
         }, "sign-out"))),
     h("div", {class: "workspace"}, h("header", {}, h("nav", {"aria-label": "Section navigation"}, tabs),
       button("Refresh", () => reload().catch(error => message(error.message)))),
@@ -158,7 +154,7 @@ function adminPage() {
   const assets = options(data.assets, item => item.name);
   const entities = options(data.entities, item => pathFor(item.id));
   const spaces = options(data.entities.filter(item => item.kind !== "organization"), item => pathFor(item.id));
-  const users = options(data.users, item => item.email);
+  const users = options(data.users, item => item.username);
   if (tab === "Overview") {
     return h("div", {class: "grid"}, ...[
       ["Properties", data.entities.length, "Entities"], ["Equipment", data.assets.length, "Assets"],
@@ -215,15 +211,10 @@ function adminPage() {
       ]), "No devices registered.")));
   }
   if (tab === "Users") {
-    return h("div", {class: "stack"}, panel("Add an account", form([
-      field("Email", input("email", "email")), field("Initial password", input("password", "password", {minlength: "12"})),
-      field("System administrator", input("admin", "checkbox", {required: false}))], "Create account",
-      values => mutate("user", {...values, admin: values.admin === "on"}))),
-      panel("Reset a password", form([field("Account", select("user", users)),
-        field("New password", input("password", "password", {minlength: "12"}))], "Reset password",
-        values => mutate("password", values))),
-      panel("Accounts", table(["Email", "System access"], data.users.map(user =>
-        [user.email, user.admin ? "Administrator" : "User"]), "No accounts.")));
+    return panel("Account administration", h("div", {class: "actions"},
+      h("a", {href: "/users"}, "Manage users"), h("a", {href: "/smtp"}, "SMTP gateway"),
+      h("a", {href: "/sign-in-access"}, "Administrator sign-in access")),
+      table(["Username"], data.users.map(user => [user.username]), "No accounts."));
   }
   const scope = select("scope", [["entity", "Property or space"], ["asset", "Asset"]]);
   const target = select("target", []);
@@ -235,7 +226,7 @@ function adminPage() {
     field("Access level", select("role", [["view", "View readings"], ["control", "View and control"]]))],
     "Save permission", values => mutate("grant", values))),
     panel("Permissions", table(["Account", "Scope", "Access", "Action"], data.grants.map(grant => [
-      data.users.find(item => item.id === grant.user_id)?.email,
+      data.users.find(item => item.id === grant.user_id)?.username,
       grant.scope === "entity" ? pathFor(grant.scope_id) : data.assets.find(item => item.id === grant.scope_id)?.name,
       grant.role,
       button("Revoke", async () => {

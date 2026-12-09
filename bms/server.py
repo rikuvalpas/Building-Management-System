@@ -4,7 +4,6 @@ import argparse
 from contextlib import closing
 import getpass
 import hashlib
-import hmac
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import importlib.util
@@ -20,25 +19,21 @@ import time
 from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parent
-SESSION = "__Host-bms-session"
+COOKIES = {name: "__Host-bms-" + name for name in ("user", "admin", "pending")}
 PARENTS = {"location": {"organization"}, "building": {"location"}, "apartment": {"building"},
            "room": {"building", "apartment"}, "zone": {"location", "building", "apartment"}}
 SCOPES = {"entity": "entities", "asset": "assets"}
 SENSOR_METRICS = {"room_c", "outside_c", "energy_kwh", "price_per_kwh"}
 SCHEMA = """
-CREATE TABLE IF NOT EXISTS users(id TEXT PRIMARY KEY, email TEXT UNIQUE NOT NULL,
- password TEXT NOT NULL, admin INTEGER NOT NULL);
-CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY, user_id TEXT REFERENCES users(id),
- portal TEXT NOT NULL, expires INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS entities(id TEXT PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL,
  parent_id TEXT REFERENCES entities(id));
 CREATE TABLE IF NOT EXISTS assets(id TEXT PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL,
  entity_id TEXT NOT NULL REFERENCES entities(id));
 CREATE TABLE IF NOT EXISTS devices(id TEXT PRIMARY KEY, asset_id TEXT UNIQUE NOT NULL REFERENCES assets(id),
  token TEXT UNIQUE);
-CREATE TABLE IF NOT EXISTS grants(user_id TEXT REFERENCES users(id), scope TEXT, scope_id TEXT, role TEXT NOT NULL,
+CREATE TABLE IF NOT EXISTS grants(user_id TEXT REFERENCES accounts(id) ON DELETE CASCADE, scope TEXT, scope_id TEXT, role TEXT NOT NULL,
  PRIMARY KEY(user_id, scope, scope_id));
-CREATE TABLE IF NOT EXISTS dashboards(user_id TEXT PRIMARY KEY REFERENCES users(id), layout TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS dashboards(user_id TEXT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE, layout TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS samples(asset_id TEXT PRIMARY KEY REFERENCES assets(id), observed INTEGER, data TEXT);
 CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY, actor TEXT NOT NULL, asset TEXT NOT NULL,
  action TEXT NOT NULL, created INTEGER NOT NULL);
@@ -47,12 +42,6 @@ CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY, actor TEXT NOT NULL, as
 
 def digest(value):
     return hashlib.sha256(value.encode()).hexdigest()
-
-
-def password_hash(password, salt=None):
-    salt = salt or secrets.token_hex(16)
-    result = hashlib.scrypt(password.encode(), salt=bytes.fromhex(salt), n=32768, r=8, p=1, maxmem=64 * 1024**2)
-    return salt + ":" + result.hex()
 
 
 def identifier():
@@ -69,17 +58,6 @@ def label(value):
     return value.strip()
 
 
-def email_key(value):
-    require(isinstance(value, str) and len(value) <= 254 and re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", value),
-            "Enter a valid email address")
-    return value.lower()
-
-
-def checked_password(value):
-    require(isinstance(value, str) and 12 <= len(value) <= 256, "Use a password of 12 to 256 characters")
-    return password_hash(value)
-
-
 class RequestError(Exception):
     def __init__(self, status, message):
         super().__init__(message)
@@ -92,12 +70,15 @@ class State:
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.execute("PRAGMA journal_mode=WAL")
+        if self.db.execute("SELECT 1 FROM sqlite_master WHERE name='users'").fetchone():
+            if self.db.execute("SELECT 1 FROM users LIMIT 1").fetchone():
+                raise ValueError("Legacy BMS accounts exist. Back up the database and migrate them before upgrading.")
+            self.db.executescript("BEGIN IMMEDIATE; DROP TABLE dashboards; DROP TABLE grants; "
+                                  "DROP TABLE sessions; DROP TABLE users; COMMIT;")
         self.db.executescript(SCHEMA)
         self.modules = {}
         self.adapters = {}
         self.widgets = {}
-        self.dummy_password = password_hash(secrets.token_hex(16))
-        self.login_attempts = {}
         for entry in sorted(module_path.glob("*/__init__.py")):
             name = entry.parent.name
             spec = importlib.util.spec_from_file_location("bms_module_" + name, entry)
@@ -124,29 +105,6 @@ class State:
 
     def find(self, table, key):
         return self.one(f"SELECT * FROM {table} WHERE id=?", key) if isinstance(key, str) else None
-
-    def user(self, portal, raw):
-        return self.one("""SELECT users.id,email,admin FROM sessions JOIN users ON users.id=sessions.user_id
-                           WHERE token=? AND portal=? AND expires>?""", digest(raw), portal, int(time.time()))
-
-    def login(self, email, password, portal, client):
-        now = time.monotonic()
-        self.login_attempts = {key: item for key, item in self.login_attempts.items() if now - item[0] < 300}
-        key = (portal, client)
-        started, count = self.login_attempts.get(key, (now, 0))
-        require(count < 12, "Too many sign-in attempts. Try again in five minutes", 429)
-        self.login_attempts[key] = (started, count + 1)
-        email = email_key(email)
-        user = self.one("SELECT * FROM users WHERE email=?", email)
-        expected = user["password"] if user else self.dummy_password
-        valid = isinstance(password, str) and len(password) <= 256 and hmac.compare_digest(
-            expected, password_hash(password, expected.split(":")[0]))
-        require(valid and user and (portal == "user" or user["admin"]), "Sign-in failed", 401)
-        token = secrets.token_urlsafe(32)
-        self.db.execute("DELETE FROM sessions WHERE expires<=?", (int(time.time()),))
-        self.db.execute("INSERT INTO sessions VALUES(?,?,?,?)", (digest(token), user["id"], portal, int(time.time()) + 43200))
-        self.login_attempts.pop(key, None)
-        return token
 
     def permission(self, user, entity, asset=None):
         if user["admin"]:
@@ -195,7 +153,7 @@ class State:
 
     def admin_data(self):
         return {
-            "users": self.rows("SELECT id,email,admin FROM users ORDER BY email"),
+            "users": self.rows("SELECT id,username FROM accounts ORDER BY username"),
             "entities": self.rows("SELECT * FROM entities ORDER BY name"),
             "assets": self.rows("SELECT * FROM assets ORDER BY name"),
             "devices": self.rows("SELECT id,asset_id,token IS NOT NULL AS active FROM devices"),
@@ -206,16 +164,7 @@ class State:
 
     def admin_change(self, action, body, actor):
         new_id = identifier()
-        if action == "user":
-            email = email_key(body.get("email"))
-            self.db.execute("INSERT INTO users VALUES(?,?,?,?)",
-                            (new_id, email, checked_password(body.get("password")), int(body.get("admin") is True)))
-        elif action == "password":
-            user = self.find("users", body.get("user"))
-            require(user, "Select an account")
-            self.db.execute("UPDATE users SET password=? WHERE id=?", (checked_password(body.get("password")), user["id"]))
-            self.db.execute("DELETE FROM sessions WHERE user_id=?", (user["id"],))
-        elif action == "entity":
+        if action == "entity":
             kind, parent = body.get("kind"), body.get("parent") or None
             require(isinstance(kind, str) and (kind == "organization" or kind in PARENTS), "Select an entity type")
             record = self.find("entities", parent)
@@ -236,7 +185,7 @@ class State:
         elif action in ("grant", "revoke-grant"):
             scope = body.get("scope")
             require(isinstance(scope, str) and scope in SCOPES, "Select an access scope")
-            user, target = self.find("users", body.get("user")), self.find(SCOPES[scope], body.get("target"))
+            user, target = self.find("accounts", body.get("user")), self.find(SCOPES[scope], body.get("target"))
             require(user and target, "Select an account and scope")
             values = (user["id"], scope, target["id"])
             if action == "grant":
@@ -322,7 +271,7 @@ class State:
         code, result = adapter.command(body.get("key"), body.get("value"), time.monotonic())
         if code == 202:
             self.db.execute("INSERT INTO audit(actor,asset,action,created) VALUES(?,?,?,?)",
-                            (user["email"], asset["id"], json.dumps({"control": body["key"], "value": body["value"],
+                            (user["username"], asset["id"], json.dumps({"control": body["key"], "value": body["value"],
                                                                     "command": result["id"]}), int(time.time())))
         return code, result
 
@@ -335,7 +284,7 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-    def reply(self, code, body, mime="application/json", cookie=None):
+    def reply(self, code, body, mime="application/json", cookies=()):
         if mime == "application/json":
             body = json.dumps(body, separators=(",", ":"), allow_nan=False).encode()
         self.send_response(code)
@@ -344,24 +293,28 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
-        self.send_header("Content-Security-Policy", "default-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
-        if cookie is not None:
-            age = 43200 if cookie else 0
-            self.send_header("Set-Cookie", f"{SESSION}={cookie}; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age={age}")
+        self.send_header("Content-Security-Policy", "default-src 'self'; worker-src 'self' blob:; "
+                         "style-src 'self' 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
+        for name, value in cookies:
+            expiry = "" if value else "; Max-Age=0"
+            self.send_header("Set-Cookie", f"{COOKIES[name]}={value}; Path=/; Secure; HttpOnly; SameSite=Strict{expiry}")
         self.end_headers()
         self.wfile.write(body)
 
     def body(self):
-        length = int(self.headers.get("Content-Length", "0"))
+        lengths = self.headers.get_all("Content-Length", [])
+        require(not self.headers.get("Transfer-Encoding") and len(lengths) == 1 and lengths[0].isdigit(),
+                "Invalid request framing")
+        length = int(lengths[0])
         require(0 < length <= 32768, "Invalid request size", 413)
         require(self.headers.get_content_type() == "application/json", "Use JSON", 415)
         body = json.loads(self.rfile.read(length), parse_constant=lambda _: require(False, "Invalid JSON number"))
         require(isinstance(body, dict), "Expected a JSON object")
         return body
 
-    def cookie(self):
+    def cookie(self, name):
         try:
-            cookie = SimpleCookie(self.headers.get("Cookie", "")).get(SESSION)
+            cookie = SimpleCookie(self.headers.get("Cookie", "")).get(COOKIES[name])
         except CookieError:
             return ""
         return cookie.value if cookie else ""
@@ -376,16 +329,36 @@ class Handler(BaseHTTPRequestHandler):
             return (*state.device_exchange(self.headers.get("Authorization", ""), self.body()), None)
         if method == "GET" and path == "/api/portal":
             return 200, {"portal": portal}, None
+        access = self.server.access
+        client = self.headers.get("X-BMS-Client", "" if portal == "admin" else self.client_address[0])
+        if method == "GET" and path == "/access/login-challenge":
+            data, _, code = access.handle(portal, "login-challenge", {}, "", "", client)
+            return code, data, None
         if method == "POST":
             require(self.headers.get("Origin") == "https://" + host, "Invalid request origin", 403)
             body = self.body()
-            if path == "/api/login":
-                client = self.headers.get("X-BMS-Client", self.client_address[0])
-                token = state.login(body.get("email"), body.get("password"), portal, client)
-                return 200, {"signedIn": True}, token
-        raw = self.cookie()
-        user = state.user(portal, raw)
-        require(user and (portal == "user" or user["admin"]), "Sign in to continue", 401)
+        if method == "POST" and path.startswith("/access/"):
+            action = path.removeprefix("/access/")
+            common = {"login", "logout"}
+            admin_actions = {"users", "save-user", "delete-user", "reset-mfa", "smtp", "save-smtp",
+                             "login-policy", "save-login-policy"}
+            user_actions = {"verify", "email-send", "passkey-start", "recover-start", "recover-finish",
+                            "account", "add-address", "verify-address", "remove-address",
+                            "enable-email", "totp-start", "totp-finish", "register-start", "register-finish", "disable"}
+            require(action in common or action in (admin_actions if portal == "admin" else user_actions),
+                    "Unknown sign-in action", 404)
+            data, session, code = access.handle(portal, action, body, self.cookie(portal),
+                                                self.cookie("pending") if portal == "user" else "", client)
+            cookies = ()
+            if session:
+                kind, token = session
+                names = (portal, "pending") if portal == "user" else (portal,)
+                cookies = tuple((name, token if name == kind else "") for name in names)
+            return code, data, cookies
+        owner = access.session(portal, self.cookie(portal))
+        require(owner, "Sign in to continue", 401)
+        user = ({"id": "admin", "username": "Administrator", "admin": True} if portal == "admin" else
+                {"id": owner, "username": access.account(owner, by_id=True)["username"], "admin": False})
         if method == "GET":
             if path == "/api/account":
                 return 200, user, None
@@ -393,9 +366,6 @@ class Handler(BaseHTTPRequestHandler):
                 data = state.admin_data() if portal == "admin" else state.user_data(user)
                 return 200, data, None
         if method == "POST":
-            if path == "/api/logout":
-                state.db.execute("DELETE FROM sessions WHERE token=?", (digest(raw),))
-                return 200, {"signedOut": True}, ""
             if portal == "admin" and path.startswith("/api/admin/"):
                 return 200, state.admin_change(path.removeprefix("/api/admin/"), body, user), None
             if portal == "user" and path == "/api/dashboard":
@@ -408,8 +378,16 @@ class Handler(BaseHTTPRequestHandler):
     def dispatch(self, method):
         files = {"/": ("index.html", "text/html; charset=utf-8"),
                  "/app.js": ("app.js", "text/javascript; charset=utf-8"),
-                 "/style.css": ("style.css", "text/css; charset=utf-8")}
+                 "/style.css": ("style.css", "text/css; charset=utf-8"),
+                 "/auth.js": ("auth.js", "text/javascript; charset=utf-8"),
+                 "/vendor/altcha.min.js": ("vendor/altcha.min.js", "text/javascript; charset=utf-8")}
         path = urlsplit(self.path).path
+        portal = self.server.hosts.get(self.headers.get("Host", "").lower())
+        if method == "GET" and portal and (path in {"/login", "/account", "/smtp", "/sign-in-access", "/users"}):
+            if path != "/login" and (path == "/account") != (portal == "user"):
+                return self.reply(404, {"error": "Unknown page"})
+            html = (ROOT / "web/auth.html").read_text().replace("PORTAL_ROLE", portal)
+            return self.reply(200, html.encode(), "text/html; charset=utf-8")
         if method == "GET" and path in files and self.headers.get("Host", "").lower() in self.server.hosts:
             file, mime = files[path]
             return self.reply(200, (ROOT / "web" / file).read_bytes(), mime)
@@ -422,7 +400,7 @@ class Handler(BaseHTTPRequestHandler):
             code, data, cookie = 409, {"error": "That record already exists or is in use"}, None
         except (ValueError, RecursionError):
             code, data, cookie = 400, {"error": "Invalid request data"}, None
-        self.reply(code, data, cookie=cookie)
+        self.reply(code, data, cookies=cookie or ())
 
     def do_GET(self):
         self.dispatch("GET")
@@ -431,31 +409,52 @@ class Handler(BaseHTTPRequestHandler):
         self.dispatch("POST")
 
 
+class PortalServer(HTTPServer):
+    def service_actions(self):
+        self.access.cleanup()
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--database", type=Path, default=Path(os.environ.get("BMS_DATABASE", "/var/lib/bms/bms.sqlite3")))
     parser.add_argument("--modules", type=Path, default=Path(os.environ.get("BMS_MODULES", "/usr/share/bms/modules")))
     parser.add_argument("--widgets", type=Path, default=Path(os.environ.get("BMS_WIDGETS", "/usr/share/bms/widget-modules")))
-    parser.add_argument("--create-admin", metavar="EMAIL")
+    parser.add_argument("--create-admin", action="store_true", help="Initialize or reset the administrator password")
     args = parser.parse_args()
     os.umask(0o077)
     state = State(args.database, args.modules, args.widgets)
+    from auth.access import Access, AccessError, password_hash
+    from cryptography.fernet import Fernet
+
+    config_file = args.database.with_name("auth.json")
     if args.create_admin:
-        password = getpass.getpass("New password: ")
+        password = getpass.getpass("New administrator password: ")
         if password != getpass.getpass("Repeat password: "):
             parser.error("Passwords differ")
         try:
-            with state.db:
-                state.admin_change("user", {"email": args.create_admin, "password": password, "admin": True}, None)
-        except (RequestError, sqlite3.IntegrityError) as exc:
+            config = json.loads(config_file.read_text()) if config_file.exists() else {"key": Fernet.generate_key().decode()}
+            config["admin_hash"] = password_hash(password)
+            temporary = config_file.with_name("auth.json.new")
+            with temporary.open("x") as output:
+                json.dump(config, output)
+            temporary.replace(config_file)
+        except (AccessError, OSError, ValueError) as exc:
             parser.error(str(exc))
+        print("Administrator password saved. Restart the service if it is running.")
         return
+    try:
+        config = json.loads(config_file.read_text())
+    except OSError:
+        parser.error("Initialize the administrator password with --create-admin")
     hosts = [os.environ.get("BMS_USER_HOST", ""), os.environ.get("BMS_ADMIN_HOST", "")]
     if len(set(hosts)) != 2 or not all(re.fullmatch(r"[a-z0-9.-]+", host) for host in hosts):
         parser.error("Configure two distinct hostnames in BMS_USER_HOST and BMS_ADMIN_HOST")
-    with closing(state.db), HTTPServer(("127.0.0.1", int(os.environ.get("BMS_PORT", "8795"))), Handler) as server:
+    access = Access(args.database, config["admin_hash"], "https://" + hosts[0], "https://" + hosts[1], config["key"])
+    access.conn.execute("PRAGMA foreign_keys=ON")
+    with closing(access.conn), closing(state.db), PortalServer(("127.0.0.1", int(os.environ.get("BMS_PORT", "8795"))), Handler) as server:
         server.hosts = dict(zip(hosts, ("user", "admin")))
         server.state = state
+        server.access = access
         server.serve_forever()
 
 
