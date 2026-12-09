@@ -9,17 +9,38 @@
 <script src="/auth.js" defer></script>
 </head>
 <body>
+<div id="auth-layout">
+<aside id="auth-sidebar" hidden>
+<div class="brand">Building<br>Management</div>
+<nav id="navigation" aria-label="Main navigation" hidden>
+<a href="/">Dashboard</a>
+<a href="/#equipment">Equipment</a>
+<a href="/#scheduling">Scheduling</a>
+<a href="/#alerts">Alerts</a>
+<a href="/account" aria-current="page">Account security</a>
+</nav>
+<nav id="admin-navigation" aria-label="Main navigation" hidden>
+<a href="/">System</a>
+<a href="/#properties">Properties</a>
+<a href="/#equipment">Equipment</a>
+<a href="/users" data-section="users">Accounts</a>
+<a href="/system-settings" data-section="settings">System Settings</a>
+</nav>
+<div class="account">
+<span id="auth-username"></span>
+<button type="button" class="sign-out" data-sign-out>Sign out</button>
+</div>
+</aside>
+<div class="workspace">
 <main class="auth-page">
+<header class="auth-header">
 <p>Building Management</p>
 <h1 id="heading">Sign in</h1>
-<nav id="navigation" aria-label="Account" hidden><a href="/">Dashboard</a></nav>
-<nav id="admin-navigation" aria-label="Administration" hidden>
-<a href="/">System</a> <a href="/users">Users</a> <a href="/smtp">SMTP gateway</a>
-<a href="/sign-in-access">Sign-in access</a>
-</nav>
-<button type="button" data-sign-out hidden>Sign out</button>
+</header>
 <p id="status" role="status" aria-live="polite"></p>
 <section id="content"></section>
 </main>
+</div>
+</div>
 </body>
 </html>

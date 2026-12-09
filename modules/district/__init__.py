@@ -3,7 +3,7 @@ from . import protocol
 TITLE = "District heating"
 KIND = "district"
 METRICS = ("room_c", "set_c", "outside_c")
-CONTROLS = ({"key": "offset", "label": "Room offset (½ °C)", "min": -6, "max": 6, "step": 1},)
+CONTROLS = ({"key": "temperature", "label": "Room target (°C)"},)
 
 
 class Adapter:
@@ -33,9 +33,18 @@ class Adapter:
 
     def status(self, now):
         state = self.relay.status(now)
-        return {**state, "set_c": state.get("nominal_c")}
+        nominal, offset = state.get("nominal_c"), state.get("offset")
+        target = nominal + offset / 2 if nominal is not None and offset is not None and not state.get("reduced") else None
+        return {**state, "set_c": target, "writable": state.get("writable") is True and target is not None,
+                "ble_sensors": self.relay.recent_ble(now)}
 
     def command(self, key, value, now):
-        if key != "offset":
-            raise ValueError("Unknown control")
-        return self.relay.enqueue({"offset": value, "revision": self.relay.telemetry.get("revision")}, now)
+        if key != "temperature" or not isinstance(value, dict) or set(value) != {"target_c", "nominal_c", "revision"}:
+            raise ValueError("Choose a room target from the available temperatures.")
+        return self.relay.enqueue(value, now)
+
+    def configure(self, settings, now):
+        keys = set(settings) - {"revision"}
+        if keys not in ({"ble_enabled", "reduced"}, {"feedback"}, {"source", "stale_s"}):
+            raise ValueError("Choose gateway settings to change.")
+        return self.relay.enqueue(settings, now)

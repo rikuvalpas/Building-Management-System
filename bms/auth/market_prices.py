@@ -94,8 +94,8 @@ PRICE_REFRESH_SECONDS = 30 * 60
 
 
 class MarketPrices:
-    def __init__(self):
-        self.executor = ThreadPoolExecutor(max_workers=1)
+    def __init__(self, executor=None):
+        self.executor = executor if executor is not None else ThreadPoolExecutor(max_workers=1)
         self.job = None
         self.key = None
         self.refresh_at = 0
@@ -125,7 +125,24 @@ class MarketPrices:
             self.refresh_at = now + PRICE_REFRESH_SECONDS
             self.job = key, self.executor.submit(collect, *key)
 
-    def view(self, market):
+    def current(self, market, timestamp):
+        zone = market_zone(market)
+        day = datetime.fromtimestamp(timestamp, zone).date()
+        current = self.key == (market, day)
+        result = self.result if current else None
+        amount = None
+        if result:
+            resolution, prices = result
+            seconds = resolution * 60
+            amount = prices.get(int(timestamp) // seconds * seconds)
+        if amount is not None:
+            status = "stale" if self.error else "ready"
+        else:
+            status = "unavailable" if result or (current and self.error) else "loading"
+        return {"amount": amount, "status": status, "includes_vat": market == "FI",
+                "source": "Pörssisähkö.net" if market == "FI" else "Energy-Charts"}
+
+    def view(self, market, *, native_only=False):
         if market == "none":
             return {"market": market, "name": MARKETS[market][0], "status": "disabled", "days": []}
         zone = market_zone(market)
@@ -134,6 +151,7 @@ class MarketPrices:
         current = self.key == (market, day)
         result = self.result if current else None
         resolution, prices = result or (15, {})
+        display_intervals = (resolution,) if native_only else (15, 60)
         return {
             "market": market, "name": MARKETS[market][0], "timezone": zone.key,
             "source": "Pörssisähkö.net" if market == "FI" else "SMARD.de via Fraunhofer Energy-Charts",
@@ -143,7 +161,7 @@ class MarketPrices:
             "days": [
                 {"date": str(day + timedelta(days=index)),
                  "intervals": {str(minutes): list(intervals(start, stop, resolution, prices, minutes))
-                               for minutes in (15, 60)}}
+                               for minutes in display_intervals}}
                 for index, (start, stop) in enumerate(((first, next_day), (next_day, end)))
             ],
         }

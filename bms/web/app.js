@@ -2,11 +2,13 @@
 
 const app = document.querySelector("#app");
 const notice = document.querySelector("#notice");
-let portal, account, data, section, tab, noticeTimer;
+let portal, account, data, section, tab, noticeTimer, editingEntity, layoutSaving = false;
 const sections = {
-  user: {"Dashboard": ["Overview", "Widgets"], "Equipment": ["All equipment", "By space"]},
+  user: {"Dashboard": ["Overview", "Widgets"], "Equipment": ["All equipment", "By space"],
+         "Scheduling": ["Heat pump schedules"], "Alerts": ["Temperature alerts"]},
   admin: {"System": ["Overview", "Command log"], "Properties": ["Entities", "Assign assets"],
-          "Equipment": ["Assets", "Device tokens"], "Accounts": ["Users", "Permissions"]}
+          "Equipment": ["Assets", "Device tokens", "District heating"], "Accounts": ["Users", "Permissions"],
+          "System Settings": ["System Settings"]}
 };
 const kinds = ["organization", "location", "building", "apartment", "room", "zone"];
 const parents = {location: ["organization"], building: ["location"], apartment: ["building"],
@@ -66,9 +68,14 @@ function form(fields, caption, callback) {
     event.preventDefault();
     const target = event.currentTarget;
     const submit = target.querySelector("[type=submit]");
+    const feedback = target.closest("dialog")?.querySelector("[role=alert]");
+    if (feedback) feedback.textContent = "";
     submit.disabled = true;
     try { await callback(Object.fromEntries(new FormData(target)), target); }
-    catch (error) { message(error.message); }
+    catch (error) {
+      if (feedback) feedback.textContent = error.message;
+      else message(error.message);
+    }
     finally { submit.disabled = false; }
   }}, ...fields, h("button", {type: "submit", class: "button primary"}, caption));
 }
@@ -80,7 +87,10 @@ function signIn() {
 
 async function enter() {
   account = await api("account");
-  section = Object.keys(sections[portal])[0];
+  const requestedSection = Object.keys(sections[portal]).find(name =>
+    "#" + name.toLowerCase() === location.hash);
+  section = portal === "admin" && location.pathname === "/system-settings"
+    ? "System Settings" : requestedSection || Object.keys(sections[portal])[0];
   tab = sections[portal][section][0];
   await reload();
 }
@@ -91,6 +101,14 @@ async function reload() {
 }
 
 function navigate(next, nextTab) {
+  if (next === "System Settings" && location.pathname !== "/system-settings") {
+    location.assign("/system-settings");
+    return;
+  }
+  if (next !== "System Settings" && location.pathname === "/system-settings") {
+    history.replaceState(null, "", "/");
+  }
+  editingEntity = null;
   section = next;
   tab = nextTab || sections[portal][section][0];
   render();
@@ -131,6 +149,23 @@ function pathFor(id) {
   return parts.join(" / ");
 }
 
+function hierarchy(items, root = null) {
+  const children = new Map();
+  for (const item of items) {
+    const siblings = children.get(item.parent_id) || [];
+    siblings.push(item);
+    children.set(item.parent_id, siblings);
+  }
+  for (const siblings of children.values()) {
+    siblings.sort((a, b) => a.name.localeCompare(b.name, undefined, {sensitivity: "base"})
+      || a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
+  }
+  function branch(parentId) {
+    return (children.get(parentId) || []).flatMap(item => [item, ...branch(item.id)]);
+  }
+  return branch(root);
+}
+
 function options(items, formatter) {
   return items.map(item => [item.id, formatter(item)]);
 }
@@ -152,8 +187,9 @@ function mutate(action, values, reloadAfter = true) {
 
 function adminPage() {
   const assets = options(data.assets, item => item.name);
-  const entities = options(data.entities, item => pathFor(item.id));
-  const spaces = options(data.entities.filter(item => item.kind !== "organization"), item => pathFor(item.id));
+  const orderedEntities = hierarchy(data.entities);
+  const entities = options(orderedEntities, item => pathFor(item.id));
+  const spaces = options(orderedEntities.filter(item => item.kind !== "organization"), item => pathFor(item.id));
   const users = options(data.users, item => item.username);
   if (tab === "Overview") {
     return h("div", {class: "grid"}, ...[
@@ -168,19 +204,54 @@ function adminPage() {
        data.assets.find(asset => asset.id === item.asset)?.name || item.asset, item.action]), "No commands recorded."));
   }
   if (tab === "Entities") {
+    const selected = data.entities.find(item => item.id === editingEntity);
     const kind = select("kind", kinds.map(item => [item, item]));
-    const parent = select("parent", [], "No parent");
-    parent.required = false;
-    kind.addEventListener("change", () => {
-      const valid = data.entities.filter(item => parents[kind.value]?.includes(item.kind));
-      parent.replaceChildren(...select("parent", options(valid, item => pathFor(item.id)), "Select a parent").children);
-      parent.disabled = kind.value === "organization";
+    const parent = select("parent", []);
+    const name = input("name", "text", {maxlength: 120, value: selected?.name});
+    const descendants = new Set(selected ? hierarchy(data.entities, selected.id).map(item => item.id) : []);
+    if (selected) descendants.add(selected.id);
+
+    function updateParents(preferred) {
+      const valid = orderedEntities.filter(item => !descendants.has(item.id) && parents[kind.value]?.includes(item.kind));
+      parent.disabled = !kind.value || kind.value === "organization";
       parent.required = !parent.disabled;
-    });
-    return h("div", {class: "stack"}, panel("Add an entity", form([
-      field("Type", kind), field("Name", input("name")), field("Parent", parent)], "Add entity", values => mutate("entity", values))),
-      panel("Property hierarchy", table(["Path", "Type"], data.entities.map(item => [pathFor(item.id), item.kind])
-        .sort((a,b) => a[0].localeCompare(b[0])), "No entities registered.")));
+      parent.replaceChildren(...select("parent", options(valid, item => pathFor(item.id)),
+        parent.disabled ? "No parent" : "Select a parent").children);
+      parent.value = valid.some(item => item.id === preferred) ? preferred : "";
+    }
+
+    kind.value = selected?.kind || "";
+    updateParents(selected?.parent_id);
+    kind.addEventListener("change", () => updateParents(parent.value));
+    return h("div", {class: "stack"}, panel(selected ? "Edit entity" : "Add an entity", form([
+      field("Type", kind), field("Name", name), field("Parent", parent)
+    ], selected ? "Save changes" : "Add entity", async values => {
+      if (selected) {
+        await api("admin/update-entity", {...values, id: selected.id});
+        editingEntity = null;
+        await reload();
+        message("Entity updated.");
+      } else {
+        await mutate("entity", values);
+      }
+    }), selected ? button("Cancel edit", () => { editingEntity = null; render(); }) : null),
+    panel("Property hierarchy", table(["Path", "Type", "Actions"], orderedEntities.map(item => [
+      pathFor(item.id), item.kind, h("div", {class: "row-actions"},
+        button("Edit", () => {
+          editingEntity = item.id;
+          render();
+          app.querySelector('input[name="name"]').focus();
+        }),
+        button("Delete", async () => {
+          if (!window.confirm("Delete " + pathFor(item.id) + "? Direct permissions for it will also be removed.")) return;
+          try {
+            await api("admin/delete-entity", {id: item.id});
+            if (editingEntity === item.id) editingEntity = null;
+            await reload();
+            message("Entity deleted.");
+          } catch (error) { message(error.message); }
+        }, "button danger"))
+    ]), "No entities registered.")));
   }
   if (tab === "Assign assets") {
     return panel("Move an asset", form([field("Asset", select("asset", assets)),
@@ -193,6 +264,7 @@ function adminPage() {
       panel("Registered assets", table(["Asset", "Type", "Location"], data.assets.map(asset =>
         [asset.name, data.kinds[asset.kind] || asset.kind, pathFor(asset.entity_id)]), "No assets registered.")));
   }
+  if (tab === "District heating") return districtSettings();
   if (tab === "Device tokens") {
     const output = h("pre", {class: "token", hidden: true});
     return h("div", {class: "stack"}, panel("Pair a device",
@@ -210,10 +282,16 @@ function adminPage() {
         }) : "—"
       ]), "No devices registered.")));
   }
+  if (tab === "System Settings") {
+    return h("div", {class: "grid"},
+      panel("SMTP gateway", h("p", {class: "muted"}, "Configure outgoing mail for recovery and email verification."),
+        h("a", {href: "/smtp"}, "Configure SMTP gateway")),
+      panel("Administrator sign-in access", h("p", {class: "muted"}, "Manage which IP addresses and networks can sign in."),
+        h("a", {href: "/sign-in-access"}, "Manage sign-in access")));
+  }
   if (tab === "Users") {
     return panel("Account administration", h("div", {class: "actions"},
-      h("a", {href: "/users"}, "Manage users"), h("a", {href: "/smtp"}, "SMTP gateway"),
-      h("a", {href: "/sign-in-access"}, "Administrator sign-in access")),
+      h("a", {href: "/users"}, "Manage users")),
       table(["Username"], data.users.map(user => [user.username]), "No accounts."));
   }
   const scope = select("scope", [["entity", "Property or space"], ["asset", "Asset"]]);
@@ -236,48 +314,461 @@ function adminPage() {
     ]), "No permissions granted.")));
 }
 
+const dashboardColumns = 12;
+const dashboardRows = 120;
+const priceDays = new Map();
+const temperatureDrafts = new Map();
+
+function boxFor(item, index) {
+  return item.position || {x: index % 3 * 4, y: Math.floor(index / 3) * 2, w: 4, h: 2};
+}
+
+function fitsBox(box, ignoreId) {
+  const {x, y, w, h} = box;
+  return x >= 0 && y >= 0 && w >= 2 && h >= 1 && h <= 12 && x + w <= dashboardColumns && y + h <= dashboardRows
+    && !data.layout.some((item, index) => {
+      const other = boxFor(item, index);
+      return item.id !== ignoreId && x < other.x + other.w && other.x < x + w
+        && y < other.y + other.h && other.y < y + h;
+    });
+}
+
+function nextPosition() {
+  for (let y = 0; y <= dashboardRows - 2; y++) {
+    for (let x = 0; x <= dashboardColumns - 4; x++) {
+      const box = {x, y, w: 4, h: 2};
+      if (fitsBox(box)) return box;
+    }
+  }
+  throw new Error("There is no room for another widget. Move or resize an existing widget.");
+}
+
 async function saveLayout(layout) {
-  await api("dashboard", {layout});
-  await reload();
+  if (layoutSaving) throw new Error("Wait for the current dashboard change to finish saving.");
+  layoutSaving = true;
+  try {
+    const currentPositions = new Map(data.layout.map((item, index) => [item.id, boxFor(item, index)]));
+    const positioned = layout.map(item => ({...item, position: item.position || currentPositions.get(item.id)}));
+    await api("dashboard", {layout: positioned, revision: data.layout_revision});
+    await reload();
+  } finally {
+    layoutSaving = false;
+  }
+}
+
+function updateWidget(id, changes) {
+  return saveLayout(data.layout.map(item => item.id === id ? {...item, ...changes} : item));
+}
+
+function configureWidget(item) {
+  const definition = data.widgets.find(widget => widget.id === item.widget);
+  const market = definition?.source === "market" || (!definition && Boolean(item.market));
+  const key = market ? "market" : "asset";
+  const choices = market
+    ? Object.entries(data.markets).sort((a, b) => a[1].localeCompare(b[1]))
+    : options(data.assets.filter(asset => asset.metrics.includes(definition?.metric)), asset => asset.name);
+  if (item[key] && !choices.some(([id]) => id === item[key])) {
+    choices.push([item[key], "Current source unavailable"]);
+  }
+  const source = select(key, choices, "Unconfigured");
+  source.required = false;
+  source.value = item[key] || "";
+
+  const position = boxFor(item, data.layout.indexOf(item));
+  const heading = h("h2", {id: "widget-settings-heading"}, "Configure widget");
+  const dialog = h("dialog", {class: "widget-dialog", "aria-labelledby": heading.id}, heading);
+  const number = (name, text, value, min, max) =>
+    field(text, input(name, "number", {value, min, max, step: 1}));
+  const positions = h("fieldset", {class: "widget-geometry"}, h("legend", {}, "Dashboard position and size"),
+    number("column", "Column", position.x + 1, 1, dashboardColumns),
+    number("row", "Row", position.y + 1, 1, dashboardRows),
+    number("width", "Width in columns", position.w, 2, dashboardColumns),
+    number("height", "Height in rows", position.h, 1, 12));
+  const display = select("display", [["spot", "Current price"], ["chart", "Bar chart"],
+    ["table", "Table"], ["both", "Bar chart and table"]]);
+  display.value = item.display || "spot";
+  const config = form([
+    field("Widget name", input("name", "text", {maxlength: 120, value: item.name || definition?.label || "Widget"})),
+    definition ? field(market ? "Electricity market" : "Asset", source) : null,
+    definition?.id === "electricity-price" && !choices.length
+      ? h("p", {class: "muted widget-help"}, "No available assets report electricity prices. For published spot prices, create an Electricity market price widget and select a market.") : null,
+    definition && market ? field("Price display", display) : null,
+    definition && market ? h("label", {class: "check-label"},
+      input("show_current", "checkbox", {required: false, checked: item.show_current !== false}),
+      "Show current price as a number") : null,
+    positions, h("p", {role: "alert", class: "widget-error"})
+  ], "Save widget", async values => {
+    const {column, row, width, height, name} = values;
+    const box = {x: Number(column) - 1, y: Number(row) - 1, w: Number(width), h: Number(height)};
+    if (!fitsBox(box, item.id)) throw new Error("Choose a position and size that fit without covering another widget.");
+    const changes = {name, position: box};
+    if (definition) changes[key] = values[key];
+    if (definition && market) {
+      changes.show_current = values.show_current === "on";
+      changes.display = !changes.show_current && values.display === "spot" ? "both" : values.display;
+    }
+    await updateWidget(item.id, changes);
+    dialog.remove();
+  });
+  config.append(button("Cancel", () => dialog.close()));
+  dialog.append(config);
+  dialog.addEventListener("close", () => dialog.remove());
+  document.body.append(dialog);
+  dialog.showModal();
+}
+
+function placeWidget(card, {x, y, w, h}) {
+  card.style.gridColumn = (x + 1) + " / span " + w;
+  card.style.gridRow = (y + 1) + " / span " + h;
+}
+
+function widgetHandle(card, item, position, resize, title) {
+  const handle = button(resize ? "◢" : title, () => {
+    if (!handle.suppressClick) configureWidget(item);
+    handle.suppressClick = false;
+  }, resize ? "widget-handle resize-handle" : "widget-handle move-handle");
+  handle.setAttribute("aria-label", (resize ? "Resize " : "Move ") + title);
+  handle.title = resize ? "Drag this corner to resize" : "Drag this title to move";
+  handle.addEventListener("pointerdown", start => {
+    if (start.button !== 0 || !start.isPrimary || layoutSaving) return;
+    const grid = card.parentElement;
+    const gap = parseFloat(getComputedStyle(grid).columnGap);
+    const column = (grid.clientWidth + gap) / dashboardColumns;
+    const row = parseFloat(getComputedStyle(grid).gridAutoRows) + gap;
+    if (!Number.isFinite(row)) return;
+    const scrollY = window.scrollY;
+    let candidate = position;
+    let dragged = false;
+    handle.setPointerCapture(start.pointerId);
+    const move = event => {
+      if (event.pointerId !== start.pointerId) return;
+      const dx = Math.round((event.clientX - start.clientX) / column);
+      const dy = Math.round((event.clientY - start.clientY + window.scrollY - scrollY) / row);
+      if (!dragged && !dx && !dy) return;
+      dragged = true;
+      card.classList.add("widget-dragging");
+      candidate = resize ? {...position, w: position.w + dx, h: position.h + dy}
+        : {...position, x: position.x + dx, y: position.y + dy};
+      if (fitsBox(candidate, item.id)) placeWidget(card, candidate);
+    };
+    const finish = async event => {
+      if (event.pointerId !== start.pointerId) return;
+      handle.removeEventListener("pointermove", move);
+      handle.removeEventListener("pointerup", finish);
+      handle.removeEventListener("lostpointercapture", finish);
+      card.classList.remove("widget-dragging");
+      handle.suppressClick = dragged;
+      if (!dragged) return;
+      try {
+        if (event.type !== "pointerup") return;
+        if (!fitsBox(candidate, item.id)) throw new Error("Choose an open area on the dashboard.");
+        await updateWidget(item.id, {position: candidate});
+      } catch (error) {
+        message(error.message);
+      } finally {
+        placeWidget(card, position);
+        setTimeout(() => { handle.suppressClick = false; }, 0);
+      }
+    };
+    handle.addEventListener("pointermove", move);
+    handle.addEventListener("pointerup", finish);
+    handle.addEventListener("lostpointercapture", finish);
+  });
+  return handle;
+}
+
+function priceChart(rows, formatTime, resolution, timestamp) {
+  const amounts = rows.map(([, amount]) => amount).filter(Number.isFinite);
+  const high = Math.max(1, ...amounts);
+  const low = Math.min(0, ...amounts);
+  const scale = high - low;
+  const zero = -low / scale * 100;
+  const bars = h("div", {class: "price-bars", role: "img",
+    "aria-label": "Price bar chart, " + Math.min(...amounts).toFixed(2) + " to " + Math.max(...amounts).toFixed(2)
+      + " euro cents per kilowatt-hour"});
+  const levels = [...new Set([low, 0, (high + low) / 2, high])];
+  const axis = h("div", {class: "price-axis"});
+  for (const level of levels) {
+    const line = h("div", {class: level === 0 ? "price-zero" : "price-gridline"});
+    const text = h("span", {}, level.toFixed(2));
+    line.style.bottom = text.style.bottom = (level - low) / scale * 100 + "%";
+    axis.append(text);
+    bars.append(line);
+  }
+  const ticks = h("div", {class: "price-times"});
+  let currentLabel = null;
+  rows.forEach(([stamp, amount], index) => {
+    const column = h("div", {class: "price-column"});
+    const current = stamp <= timestamp && timestamp < stamp + resolution * 60;
+    if (Number.isFinite(amount)) {
+      const bar = h("span", {class: "price-bar" + (current ? " current-price-bar" : amount < 0 ? " negative" : ""),
+        title: (current ? "Current interval · " : "") + formatTime(stamp) + " · " + amount.toFixed(2) + " ¢/kWh"});
+      bar.style.bottom = (amount < 0 ? zero + amount / scale * 100 : zero) + "%";
+      bar.style.height = Math.abs(amount) / scale * 100 + "%";
+      column.append(bar);
+      if (current) currentLabel = h("p", {class: "price-legend"}, "Current interval · " + formatTime(stamp));
+    }
+    bars.append(column);
+    if (index % (180 / resolution) === 0) {
+      const tick = h("span", {class: index % (360 / resolution) ? "price-tick-extra" : ""}, formatTime(stamp));
+      tick.style.left = index / rows.length * 100 + "%";
+      ticks.append(tick);
+    }
+  });
+  return h("div", {class: "price-chart-frame"}, h("div", {class: "price-chart"}, axis,
+    h("div", {class: "price-chart-plot"}, bars, ticks)), currentLabel);
+}
+
+function priceForecast(item, forecast) {
+  const region = h("div", {class: "widget-forecast"});
+  const day = select("day", [["0", "Today"], ["1", "Tomorrow"]]);
+  day.value = priceDays.get(item.id) || "0";
+  const view = h("div");
+  const renderDay = () => {
+    const selected = forecast?.days?.[Number(day.value)];
+    const rows = selected?.intervals[forecast.resolution] || [];
+    const hasPrices = rows.some(([, value]) => Number.isFinite(value));
+    if (!hasPrices) {
+      const text = forecast?.status === "error" ? "Unable to load prices."
+        : !forecast || forecast.status === "loading" ? "Loading prices…"
+        : day.value === "1" ? "Tomorrow’s prices have not been published yet."
+        : "No prices available for today.";
+      view.replaceChildren(h("p", {class: "muted"}, text));
+      return;
+    }
+    const localTime = new Intl.DateTimeFormat(undefined, {timeZone: forecast.timezone, hour: "2-digit", minute: "2-digit", hourCycle: "h23"});
+    const tableTime = new Intl.DateTimeFormat(undefined, {timeZone: forecast.timezone,
+      hour: "2-digit", minute: "2-digit", hourCycle: "h23", timeZoneName: "shortOffset"});
+    const time = stamp => localTime.format(stamp * 1000);
+    view.replaceChildren(h("p", {class: "muted"}, selected.date + " · " + forecast.resolution + " min · ¢/kWh"));
+    if (item.display !== "table") view.append(priceChart(rows, time, forecast.resolution, forecast.timestamp ?? Date.now() / 1000));
+    if (item.display !== "chart") view.append(table(["Market time", "¢/kWh"],
+      rows.map(([stamp, value]) => [tableTime.format(stamp * 1000), Number.isFinite(value) ? value.toFixed(2) : "—"]),
+      "No prices for the selected day."));
+  };
+  day.addEventListener("change", () => {
+    priceDays.set(item.id, day.value);
+    renderDay();
+  });
+  region.append(field("Price day", day), view);
+  renderDay();
+  return region;
 }
 
 function widgetCard(item, index) {
   const widget = data.widgets.find(entry => entry.id === item.widget);
   const asset = data.assets.find(entry => entry.id === item.asset);
-  const amount = asset?.status[widget?.metric];
-  const edit = tab === "Widgets";
-  const change = async delta => {
-    const layout = data.layout.slice();
-    const [moved] = layout.splice(index, 1);
-    if (delta !== null) layout.splice(index + delta, 0, moved);
-    try { await saveLayout(layout); } catch (error) { message(error.message); }
-  };
-  return panel(widget?.label || "Widget unavailable", h("p", {class: "muted"}, asset?.name || "Asset unavailable"),
-    h("div", {class: "reading"}, typeof amount === "number" ? amount.toFixed(widget.decimals) + " " + widget.unit : "—"),
-    edit ? h("div", {class: "actions"},
-      index > 0 ? button("Move earlier", () => change(-1)) : null,
-      index < data.layout.length - 1 ? button("Move later", () => change(1)) : null,
-      button("Remove", () => change(null))) : null);
+  const market = widget?.source === "market";
+  const price = market ? data.prices[item.market] : null;
+  const amount = market ? price?.amount : asset?.status[widget?.metric];
+  const source = market ? data.markets[item.market] || "Choose a market"
+    : asset?.name || (item.asset ? "Asset unavailable" : "Choose an asset");
+  const detail = price?.status === "loading" ? "Loading market price…"
+    : price?.status === "unavailable" ? "Current price unavailable"
+    : price?.status === "stale" ? "Last fetched market price"
+    : price?.source ? price.source + (price.includes_vat ? " · VAT included" : " · Excludes VAT") : "";
+  const position = boxFor(item, index);
+  const title = item.name || widget?.label || "Widget unavailable";
+  const editing = tab === "Widgets";
+  const card = h("section", {class: "panel dashboard-widget" + (editing ? " editing-widget" : ""), "data-widget": item.id});
+  const content = h("div", {class: "widget-content"},
+    h("p", {class: "muted widget-source"}, source),
+    !market || item.show_current !== false
+      ? h("div", {class: "reading"}, typeof amount === "number" ? amount.toFixed(widget.decimals) + " " + widget.unit : "—")
+      : null,
+    detail ? h("small", {class: "muted"}, detail) : null);
+  card.append(h("h2", {}, editing ? widgetHandle(card, item, position, false, title) : title), content);
+  placeWidget(card, position);
+  if (market && item.market && ["chart", "table", "both"].includes(item.display)) {
+    content.append(priceForecast(item, price?.forecast));
+  }
+  if (editing) {
+    card.append(h("div", {class: "row-actions widget-actions"},
+      button("Configure", () => configureWidget(item)),
+      button("Remove", async () => {
+        try { await saveLayout(data.layout.filter(entry => entry.id !== item.id)); }
+        catch (error) { message(error.message); }
+      })), widgetHandle(card, item, position, true, title));
+  }
+  return card;
+}
+
+async function sendEquipmentCommand(asset, key, value) {
+  await api("command", {asset: asset.id, key, value});
+  if (key === "temperature") temperatureDrafts.delete(asset.id);
+  await reload();
+  message("Command queued. Waiting for the controller.");
+}
+
+const degrees = value => value.toFixed(1) + " °C";
+const switches = [["true", "Enabled"], ["false", "Disabled"]];
+
+function selected(name, choices, value) {
+  const control = select(name, choices);
+  control.value = String(value);
+  return control;
+}
+
+function districtSettings() {
+  const cards = data.assets.filter(asset => asset.kind === "district").map(asset => {
+    const status = data.district[asset.id];
+    const pending = status.command?.result === "queued";
+    const configure = async settings => {
+      await api("admin/district-settings", {asset: asset.id, revision: status.revision, ...settings});
+      await reload();
+      message("Settings queued. Waiting for the gateway.");
+    };
+    const controls = [];
+    if (status.online && !pending && typeof status.ble_enabled === "boolean" && typeof status.reduced === "boolean") {
+      controls.push(form([
+        field("BLE reception", selected("ble", switches, status.ble_enabled)),
+        field("Reduced room setpoint", selected("reduced", switches, status.reduced))
+      ], "Apply gateway settings", values => configure({
+        ble_enabled: values.ble === "true", reduced: values.reduced === "true"
+      })));
+    }
+    if (status.writable && !pending && typeof status.feedback === "boolean" && !status.reduced) {
+      controls.push(form([field("Room feedback", selected("feedback", switches, status.feedback))], "Apply feedback",
+        values => configure({feedback: values.feedback === "true"})));
+    }
+    if (status.online && !pending && status.source && Number.isInteger(status.stale_s)) {
+      const sources = [["local", "Gateway probe"], ["indoor", "Indoor display probe"], ["outdoor", "Outdoor only"]];
+      for (const sensor of status.lan_sensors || []) {
+        if (sensor.host) sources.push(["lan" + sensor.slot, "LAN sensor " + sensor.slot]);
+      }
+      if (!sources.some(([key]) => key === status.source)) sources.push([status.source, "Current external source"]);
+      controls.push(form([
+        field("Room feedback source", selected("source", sources, status.source)),
+        field("Stale timeout (seconds)", input("stale", "number", {min: 30, max: 1800, value: status.stale_s}))
+      ], "Apply source", values => configure({source: values.source, stale_s: Number(values.stale)})));
+    }
+    const names = (status.ble_sensors || []).map(sensor =>
+      form([field(sensor.address, input("name", "text", {maxlength: 48, value: sensor.name}))], "Save name",
+        values => mutate("district-ble-name", {asset: asset.id, address: sensor.address, name: values.name})));
+    return panel(asset.name, h("p", {class: "muted"}, pathFor(asset.entity_id)),
+      h("p", {}, status.online ? "Gateway online" : "Gateway offline"),
+      status.command ? h("p", {}, "Last command · " + status.command.result) : null,
+      ...controls, h("h3", {}, "BLE sensor names"),
+      ...(names.length ? names : [h("p", {class: "muted"}, "No recent BLE advertisements.")]));
+  });
+  return h("div", {class: "stack"}, cards.length ? cards : h("p", {}, "No district heating assets registered."));
+}
+
+function temperatureRoller(asset, control, pending) {
+  const {nominal_c: nominal, revision, set_c: reported} = asset.status;
+  const district = asset.kind === "district";
+  const {min, max, step} = district ? {min: nominal - 3, max: nominal + 3, step: 0.5} : control;
+  const values = Array.from({length: Math.round((max - min) / step) + 1}, (_, index) => min + index * step);
+  const saved = temperatureDrafts.get(asset.id);
+  const draft = district ? (saved && saved.nominal === nominal && saved.revision === revision ? saved.target : null) : saved;
+  let current = values.find(value => Math.abs(value - (draft ?? reported ?? Infinity)) < 1e-6) ?? null;
+  let applying = false;
+  const roller = h("div", {class: "temperature-roller", role: "group", "aria-label": "Target temperature in Celsius"});
+  const caption = h("span", {class: "temperature-selection"});
+  const controls = h("div", {class: "temperature-control"});
+  const apply = button("Apply temperature", async () => {
+    applying = true;
+    apply.disabled = true;
+    const value = district ? {target_c: current, nominal_c: nominal, revision} : current;
+    try { await sendEquipmentCommand(asset, control.key, value); }
+    catch (error) { message(error.message); }
+    finally { applying = false; mark(current); }
+  }, "button primary");
+  function mark(value) {
+    current = value;
+    for (const child of roller.children) {
+      child.setAttribute("aria-pressed", String(Number(child.dataset.value) === current));
+      child.tabIndex = Number(child.dataset.value) === (current ?? values[0]) ? 0 : -1;
+    }
+    caption.textContent = current === null ? "Select a target" : current.toFixed(1) + " °C";
+    apply.disabled = applying || pending || current === null || Math.abs(current - (reported ?? Infinity)) < 1e-6;
+  }
+  function center(value) {
+    const choice = roller.children[values.indexOf(value)];
+    if (choice) roller.scrollLeft = choice.offsetLeft + choice.offsetWidth / 2 - roller.clientWidth / 2;
+  }
+  for (const value of values) {
+    const choice = button(value.toFixed(1), () => {
+      temperatureDrafts.set(asset.id, district ? {target: value, nominal, revision} : value);
+      mark(value);
+      center(value);
+    }, "temperature-choice");
+    choice.dataset.value = value;
+    choice.disabled = pending;
+    roller.append(choice);
+  }
+  roller.addEventListener("keydown", event => {
+    if (pending || !["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+    event.preventDefault();
+    const index = Math.max(0, values.indexOf(current));
+    const next = event.key === "Home" ? 0 : event.key === "End" ? values.length - 1
+      : Math.max(0, Math.min(values.length - 1, index + (event.key === "ArrowLeft" ? -1 : 1)));
+    roller.children[next].click();
+    roller.children[next].focus({preventScroll: true});
+  });
+  let centered = false;
+  roller.addEventListener("scrollend", () => {
+    if (!centered || pending || !roller.isConnected) return;
+    const middle = roller.scrollLeft + roller.clientWidth / 2;
+    const closest = [...roller.children].reduce((best, option) =>
+      Math.abs(option.offsetLeft + option.offsetWidth / 2 - middle) <
+        Math.abs(best.offsetLeft + best.offsetWidth / 2 - middle) ? option : best);
+    const value = Number(closest.dataset.value);
+    if (value !== current) {
+      temperatureDrafts.set(asset.id, district ? {target: value, nominal, revision} : value);
+      mark(value);
+    }
+  });
+  controls.append(h("div", {class: "temperature-heading"}, h("strong", {}, "Target temperature"), caption), roller, apply);
+  mark(current);
+  requestAnimationFrame(() => {
+    if (current !== null) center(current);
+    centered = true;
+  });
+  return controls;
 }
 
 function equipment(asset) {
+  const pending = ["queued", "delivered"].includes(asset.status.command?.result);
   const controls = asset.control && asset.status.writable ? asset.controls.map(control => {
+    if (control.key === "temperature" && ["district", "panasonic"].includes(asset.kind)) {
+      return temperatureRoller(asset, control, pending);
+    }
+    if (asset.kind === "panasonic" && control.key === "power") {
+      const on = asset.status.power_on;
+      const toggle = button(on === null ? "Unknown" : on ? "On" : "Off", async () => {
+        toggle.disabled = true;
+        try { await sendEquipmentCommand(asset, control.key, on ? 0 : 1); }
+        catch (error) { message(error.message); }
+        finally { toggle.disabled = pending || typeof on !== "boolean"; }
+      }, "power-switch");
+      toggle.setAttribute("role", "switch");
+      toggle.setAttribute("aria-label", asset.name + " power");
+      toggle.setAttribute("aria-checked", String(on === true));
+      toggle.disabled = pending || typeof on !== "boolean";
+      return h("div", {class: "power-control"}, h("strong", {}, "Power"), toggle);
+    }
     const fieldInput = control.options ? select("value", Object.entries(control.options)) :
       input("value", "number", {min: control.min, max: control.max, step: control.step});
     return form([field(control.label, fieldInput)], "Apply", async values => {
-      await api("command", {asset: asset.id, key: control.key, value: Number(values.value)});
-      await reload();
-      message("Command queued.");
+      await sendEquipmentCommand(asset, control.key, Number(values.value));
     });
   }) : [];
-  const readings = data.widgets.filter(widget => typeof asset.status[widget.metric] === "number");
+  const readings = data.widgets.filter(widget => widget.source !== "market" && typeof asset.status[widget.metric] === "number");
   return panel(asset.name, h("p", {class: "muted"}, pathFor(asset.entity_id)),
     h("p", {class: asset.status.online ? "online" : "muted"}, asset.status.online ? "Online" : "Offline"),
     ...readings.map(widget => h("p", {}, widget.label + " · " + asset.status[widget.metric].toFixed(widget.decimals) + " " + widget.unit)),
-    asset.status.command ? h("p", {}, "Last command · " + asset.status.command.result) : null, ...controls);
+    asset.status.reduced ? h("p", {}, "Reduced room setpoint enabled.") : null,
+    asset.status.command ? h("p", {}, "Last command · " + asset.status.command.result) : null,
+    ...controls,
+    asset.status.ble_sensors?.length ? h("section", {}, h("h3", {}, "BLE sensors"),
+      table(["Sensor", "Temperature", "Humidity", "Age"], asset.status.ble_sensors.map(sensor =>
+        [sensor.name, degrees(sensor.temperature_c), sensor.humidity_pct.toFixed(1) + "%", sensor.age_s + " s"]), "")) : null);
+
 }
 
 function userPage() {
+  if (section === "Scheduling" || section === "Alerts") return panasonicPage(section);
   if (section === "Equipment") {
     if (!data.assets.length) return panel("No equipment available", h("p", {}, "Equipment appears here when access is granted."));
     if (tab === "By space") {
@@ -288,20 +779,22 @@ function userPage() {
     }
     return h("div", {class: "grid"}, data.assets.map(equipment));
   }
-  const layout = data.layout.filter(item => tab === "Widgets" ||
-    (data.widgets.some(widget => widget.id === item.widget) && data.assets.some(asset => asset.id === item.asset)));
-  const cards = h("div", {class: "grid"}, layout.map(item => widgetCard(item, data.layout.indexOf(item))));
+  const ordered = data.layout.map((item, index) => ({item, index, ...boxFor(item, index)}))
+    .sort((a, b) => a.y - b.y || a.x - b.x);
+  const cards = h("div", {class: "dashboard-grid"}, ordered.map(({item, index}) => widgetCard(item, index)));
   if (tab === "Overview") {
-    return layout.length ? cards : panel("Your dashboard is empty", button("Configure widgets", () => navigate("Dashboard", "Widgets")));
+    return data.layout.length ? h("div", {class: "stack"},
+      h("div", {class: "dashboard-actions"}, button("Edit layout", () => navigate("Dashboard", "Widgets"))), cards)
+      : panel("Your dashboard is empty", button("Configure widgets", () => navigate("Dashboard", "Widgets")));
   }
-  const widget = select("widget", options(data.widgets, item => item.label));
-  const asset = select("asset", []);
-  widget.addEventListener("change", () => {
-    const metric = data.widgets.find(item => item.id === widget.value)?.metric;
-    asset.replaceChildren(...select("asset", options(data.assets.filter(item => item.metrics.includes(metric)), item => item.name)).children);
-  });
-  return h("div", {class: "stack"}, panel("Add a widget", form([field("Widget", widget), field("Asset", asset)],
-    "Add widget", values => saveLayout([...data.layout, {...values, id: crypto.randomUUID()}]))), cards);
+  return h("div", {class: "stack"}, panel("Add a widget", form([
+    field("Widget type", select("widget", options(data.widgets, item => item.label))),
+    field("Widget name", input("name", "text", {maxlength: 120}))
+  ], "Create widget", async values => {
+    const item = {...values, id: crypto.randomUUID(), position: nextPosition()};
+    await saveLayout([...data.layout, item]);
+    configureWidget(data.layout.find(entry => entry.id === item.id));
+  }), h("p", {class: "muted"}, "Drag a card by its title or resize it from the lower-right corner. Set exact dimensions under Configure.")), cards);
 }
 
 (async () => {
@@ -314,13 +807,25 @@ function userPage() {
 })();
 
 setInterval(async () => {
-  if (!account || portal !== "user" || tab !== "Overview" || document.hidden) return;
+  if (!account || portal !== "user" || document.hidden || layoutSaving) return;
+  const page = section;
+  const currentTab = tab;
+  const equipmentPage = page === "Equipment";
+  const main = app.querySelector("main");
+  if (!main || document.querySelector("dialog[open]") ||
+      (!equipmentPage && currentTab !== "Overview")) return;
+  const waiting = equipmentPage && data.assets.some(asset => ["queued", "delivered"].includes(asset.status.command?.result));
+  if (!waiting && main.contains(document.activeElement)) return;
   try {
     const next = await api("data");
-    if (tab === "Overview" && account) {
-      data = next;
-      const main = app.querySelector("main");
-      main.replaceChildren(h("h1", {}, section), userPage());
+    if (!account || section !== page || tab !== currentTab || layoutSaving) return;
+    if (equipmentPage && JSON.stringify(next.assets) === JSON.stringify(data.assets)) return;
+    const scroll = new Map([...main.querySelectorAll("[data-widget]")].map(card =>
+      [card.dataset.widget, card.querySelector(".widget-content").scrollTop]));
+    data = next;
+    main.replaceChildren(h("h1", {}, tab === "Overview" ? section : tab), userPage());
+    for (const card of main.querySelectorAll("[data-widget]")) {
+      card.querySelector(".widget-content").scrollTop = scroll.get(card.dataset.widget) || 0;
     }
   } catch (error) { message(error.message); }
-}, 10000);
+}, 5000);

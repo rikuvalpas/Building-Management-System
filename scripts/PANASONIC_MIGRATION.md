@@ -1,4 +1,4 @@
-# Migrate Panasonic accounts and the ESP32 token to BMS 0.2.0
+# Migrate Panasonic accounts and the ESP32 token to BMS 0.5.1
 
 The import preserves Panasonic usernames, password hashes, verified email addresses, email MFA, and authenticator settings. Old passkeys are omitted. Users can register new passkeys on the BMS hostname after signing in. Users who had only a passkey as their second factor will sign in with their existing password and can enroll a new method under **Account security**.
 
@@ -6,7 +6,7 @@ The import also transfers the current device credential and copies SMTP settings
 
 ## Prepare
 
-1. Install BMS 0.2.0 and the Panasonic module, initialize the administrator password, and start BMS to initialize its database. You can start with an empty asset list. Each standalone relay supplies one Panasonic controller credential.
+1. Install BMS 0.5.1 and the Panasonic module, initialize the administrator password, and start BMS to initialize its database. You can start with an empty asset list. Each standalone relay supplies one Panasonic controller credential.
 2. Back up the BMS database and its `auth.json` file.
 
 3. Confirm the BMS host can reach the configured SMTP server before moving users who depend on email MFA.

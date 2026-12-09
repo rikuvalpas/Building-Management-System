@@ -81,6 +81,14 @@ class Relay:
                 "protocol_error": self.protocol_error,
                 "command": {key: command[key] for key in ("id", "result")} if command else None}
 
+    def recent_ble(self, now):
+        if not self.online(now) or not self.telemetry.get("ble_enabled"):
+            return []
+        elapsed = max(0, int(now - self.seen))
+        return [{**sensor, "age_s": sensor["age_s"] + elapsed}
+                for sensor in self.telemetry.get("ble_sensors", [])
+                if sensor["age_s"] + elapsed < 600]
+
     def enqueue(self, body, now):
         if self.protocol_error:
             return 409, {"error": self.protocol_error}
@@ -88,6 +96,7 @@ class Relay:
         if type(revision) is not int or not 0 <= revision <= 0xffffffff:
             return 400, {"error": "A valid gateway settings revision is required."}
         body = {key: value for key, value in body.items() if key != "revision"}
+        absolute = set(body) == {"target_c", "nominal_c"}
         experimental = set(body) == {"reduced", "ble_enabled"}
         if experimental:
             if any(type(body[key]) is not bool for key in body):
@@ -95,7 +104,7 @@ class Relay:
             if "reduced" not in self.telemetry:
                 return 409, {"error": "Connect a BSB-LAN Gateway running v1.5.0 to change experimental settings."}
             change = body
-        elif self.telemetry.get("reduced") and set(body) in ({"offset"}, {"feedback"}):
+        elif self.telemetry.get("reduced") and (absolute or set(body) in ({"offset"}, {"feedback"})):
             return 409, {"error": "The administrator enabled reduced room setpoint. Normal heating controls are disabled."}
         elif set(body) == {"feedback"} and type(body["feedback"]) is bool:
             if type(self.telemetry.get("feedback")) is not bool:
@@ -124,10 +133,21 @@ class Relay:
             if type(stale) is not int or not 30 <= stale <= 1800:
                 return 400, {"error": "Enter a stale timeout from 30 to 1,800 seconds."}
             change = body
+        elif absolute:
+            nominal = self.telemetry.get("nominal_c")
+            target = body["target_c"]
+            if not in_range(body["nominal_c"], 8, 35) or not in_range(target, 5, 38):
+                return 400, {"error": "Choose a room target from the available temperatures."}
+            if nominal is None or body["nominal_c"] != nominal:
+                return 409, {"error": "The Siemens comfort temperature changed or is unavailable. Select the target again."}
+            steps = (target - nominal) * 2
+            if not -6 <= steps <= 6 or abs(steps - round(steps)) > 1e-6:
+                return 400, {"error": "Choose a target within 3 °C of the Siemens comfort temperature in 0.5 °C steps."}
+            change = {"offset": round(steps), "expected_nominal": nominal}
         elif set(body) == {"offset"} and type(body["offset"]) is int and -6 <= body["offset"] <= 6:
             change = {"offset": body["offset"]}
         else:
-            return 400, {"error": "Choose an offset between −3 and +3 °C or a room feedback mode."}
+            return 400, {"error": "Choose an available room target or change the room feedback mode."}
         self.status(now)
         if not self.online(now) or (not experimental and self.telemetry.get("writable") is not True):
             return 409, {"error": "The room controller is unavailable for adjustments."}
@@ -218,6 +238,12 @@ class Relay:
             if body.get("ack") == command["id"] and body.get("result") in ("gateway accepted", "rejected"):
                 command["result"] = body["result"]
             elif command["result"] == "queued":
+                if "expected_nominal" in command:
+                    if command["expected_nominal"] != self.telemetry["nominal_c"]:
+                        if not command.get("dispatched"):
+                            command["result"] = "rejected"
+                        return {"command": None}
+                    command["dispatched"] = True
                 pending = {key: command[key] for key in ("id", "revision", "offset", "feedback", "source", "stale_s", "sensor_slot", "sensor_host", "reduced", "ble_enabled") if key in command}
                 return {"command": pending}
         return {"command": None}

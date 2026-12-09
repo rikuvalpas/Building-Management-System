@@ -23,6 +23,13 @@ class Adapter:
         result = {}
         result["command"] = self.relay.exchange(report, now, result)
         self.relay.device_baseline = baseline
+        edit = self.relay.take_schedule()
+        if edit is not None:
+            result["schedule"] = edit
+        poll = self.relay.timing["poll_interval_s"] if self.relay.timing_live else None
+        external = self.relay.external_minimum(poll)
+        if external is not None:
+            result["external_minimum"] = external
         if baseline:
             fields = ("command", "schedule", "room_sensor_config", "timing", "market", "external_minimum")
             if result["command"] is None:
@@ -34,7 +41,21 @@ class Adapter:
         self.relay.expire(now)
         state = self.relay.status(now)
         target = state.get("target_half_c") or (state["state"][1] if state["state"] else None)
-        return {**state, "set_c": target / 2 if target else None}
+        power = (state["state"][0] & 15) != 0 if state["state"] else None
+        return {**state, "set_c": target / 2 if target else None, "power_on": power}
+
+    def schedule_status(self, now):
+        self.relay.expire(now)
+        return self.relay.schedule_status(now)[1]
+
+    def save_schedule(self, body, now):
+        self.relay.expire(now)
+        return self.relay.queue_schedule(body, now)
+
+    def alert_telemetry(self, now):
+        online = self.relay.online(now)
+        return (online, self.relay.pump_online if online else None,
+                self.relay.state if online else None, self.relay.room_c if online else None)
 
     def command(self, key, value, now):
         if key == "temperature" and type(value) in (int, float) and 16 <= value <= 30 and value * 2 % 1 == 0:

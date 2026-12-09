@@ -49,6 +49,7 @@ class ServerTest(unittest.TestCase):
         (widgets / "energy.json").write_bytes((ROOT / "modules/energy/widgets.json").read_bytes())
         state = server.State(database, ROOT / "modules", widgets)
         self.addCleanup(state.db.close)
+        self.addCleanup(state.market_executor.shutdown)
         access = Access(database, password_hash("test password 123"), "https://user.test",
                         "https://admin.test", Fernet.generate_key().decode())
         self.addCleanup(access.conn.close)
@@ -132,6 +133,31 @@ class ServerTest(unittest.TestCase):
     def exchange(self, token, body):
         return self.request("user", "/device/exchange", body, token=token)[:2]
 
+    def test_entity_edit_and_safe_delete(self):
+        ids = self.setup_assets()
+        self.mutate("update-entity", id=ids["room"], kind="room", parent=ids["building"], name="Kitchen")
+        room = next(item for item in self.admin_data()["entities"] if item["id"] == ids["room"])
+        self.assertEqual((room["name"], room["parent_id"]), ("Kitchen", ids["building"]))
+        user = self.create_user("resident")
+        self.mutate("grant", user=user, scope="entity", target=ids["room"], role="view")
+
+        for target in (ids["building"], ids["room"]):
+            self.assertEqual(self.request("admin", "/api/admin/delete-entity", {"id": target},
+                                          cookie=self.admin)[0], 409)
+        self.assertEqual(self.request("admin", "/api/admin/update-entity",
+                                      {"id": ids["location"], "kind": "location", "name": "Site",
+                                       "parent": ids["location"]}, cookie=self.admin)[0], 400)
+        self.assertEqual(self.request("admin", "/api/admin/update-entity",
+                                      {"id": ids["building"], "kind": "zone", "name": "Zone",
+                                       "parent": ids["location"]}, cookie=self.admin)[0], 409)
+        for kind in ("panasonic", "sensor"):
+            self.mutate("move", asset=ids[kind], entity=ids["building"])
+        self.mutate("delete-entity", id=ids["room"])
+        data = self.admin_data()
+        self.assertFalse(any(item["id"] == ids["room"] for item in data["entities"]))
+        self.assertFalse(any(item["scope_id"] == ids["room"] for item in data["grants"]))
+        self.assertEqual(len(data["assets"]), 3)
+
     def test_captcha_mfa_and_recovery(self):
         user_id = self.create_user("resident.one")
         access = self.server.access
@@ -175,6 +201,168 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(self.request("user", "/api/account", cookie=active)[0], 401)
         self.assertEqual(self.sign_in("user", "resident.one", "new fixture password")[0], 200)
 
+    def test_device_confirmed_panasonic_schedule_and_cache(self):
+        ids = self.setup_assets()
+        owner = self.create_user("operator")
+        self.mutate("grant", user=owner, scope="asset", target=ids["panasonic"], role="view")
+        cookie = self.login("user", "operator")
+        path = "/api/schedule/" + ids["panasonic"]
+        status, preview, _ = self.request("user", path, cookie=cookie)
+        self.assertEqual(status, 200)
+        self.assertEqual(preview["defaults"]["mode"], "off")
+        self.assertFalse(preview["can_edit"])
+        self.assertEqual(self.request("user", path, {}, cookie=cookie)[0], 403)
+        self.mutate("grant", user=owner, scope="asset", target=ids["panasonic"], role="control")
+        token = self.mutate("issue", asset=ids["panasonic"])["token"]
+        revision = "1" * 32
+        original = {**preview["defaults"], "timezone": "Europe/Helsinki", "price_limit": None}
+        report = {"boot_id": "0000000000000001", "sequence": 1, "change_mask": 7,
+                  "state": [65, 42, 0, 0, 0, 0], "writable": True, "room_c": 20,
+                  "clock_delay_s": 0, "clock_overdue": False,
+                  "schedule": {"settings": original, "revision": revision, "desired": None, "minimum_active": False}}
+        self.assertEqual(self.exchange(token, report), (200, {"change_mask": 0}))
+        proposal = {**original, "mode": "timer", "start": "22:00", "stop": "06:00",
+                    "weekdays": [0, 2], "minimum_c": 8.5}
+        self.assertEqual(self.request("user", path, {"revision": "0" * 32, "settings": proposal}, cookie=cookie)[0], 409)
+        status, queued, _ = self.request("user", path, {"revision": revision, "settings": proposal}, cookie=cookie)
+        self.assertEqual(status, 202, queued)
+        next_poll = {"boot_id": report["boot_id"], "sequence": 2, "change_mask": 0}
+        self.assertEqual(self.exchange(token, next_poll), (200, {
+            "schedule": {"id": queued["id"], "revision": revision, "settings": proposal}, "change_mask": 2}))
+        self.assertEqual(self.request("user", path, cookie=cookie)[1]["settings"], original)
+        ack = {**report["schedule"], "settings": proposal, "revision": "2" * 32,
+               "ack": {"id": queued["id"], "result": "saved"}}
+        self.assertEqual(self.exchange(token, {**next_poll, "sequence": 3, "change_mask": 2,
+                                               "schedule": ack})[0], 200)
+        confirmed = self.request("user", path, cookie=cookie)[1]
+        self.assertEqual(confirmed["update"]["result"], "saved")
+        self.assertEqual(confirmed["settings"], proposal)
+        self.server.state.adapters.clear()
+        offline = self.request("user", path, cookie=cookie)[1]
+        self.assertFalse(offline["live"])
+        self.assertFalse(offline["writable"])
+        self.assertEqual(offline["settings"], proposal)
+
+    def test_temperature_alerts_per_asset_and_account(self):
+        ids = self.setup_assets()
+        resident = self.create_user("resident")
+        other = self.create_user("other")
+        path = "/api/temperature-alerts/" + ids["panasonic"]
+        for user in (resident, other):
+            self.mutate("grant", user=user, scope="asset", target=ids["panasonic"], role="view")
+        self.mutate("grant", user=resident, scope="asset", target=ids["sensor"], role="view")
+        cookie = self.login("user", "resident")
+        other_cookie = self.login("user", "other")
+        initial = self.request("user", path, cookie=cookie)[1]
+        source = "asset:" + ids["sensor"]
+        self.assertIn(source, {sensor["id"] for sensor in initial["sensors"]})
+        self.assertNotIn(source, {sensor["id"] for sensor in self.request("user", path, cookie=other_cookie)[1]["sensors"]})
+        preferences = {**initial["settings"], "temperature": True, "sensors": [source]}
+        self.assertEqual(self.request("user", path, preferences, cookie=other_cookie)[0], 400)
+        self.assertEqual(self.request("user", path, preferences, cookie=cookie)[0], 200)
+        sensor_token = self.mutate("issue", asset=ids["sensor"])["token"]
+        self.assertEqual(self.exchange(sensor_token, {"room_c": 2})[0], 200)
+        access = self.server.access
+        with access.conn:
+            access.settings(resident, {"emails": ["resident@example.test"]})
+        monitor = self.server.state.temperature_alerts
+        start = time.monotonic()
+        with patch.object(access, "smtp", return_value={"fixture": True}), patch.object(access.mailer, "queue") as mail:
+            monitor.check(access, start)
+            self.assertEqual(self.request("user", path, cookie=cookie)[1]["active"], [])
+            monitor.check(access, start + 61)
+            active = self.request("user", path, cookie=cookie)[1]["active"]
+            self.assertIn("2°C", active[0]["message"])
+            mail.assert_called_once()
+            self.assertEqual(mail.call_args.args[1], "resident@example.test")
+            self.assertEqual(self.request("user", path, cookie=other_cookie)[1]["active"], [])
+            self.assertEqual(self.exchange(sensor_token, {"room_c": 8})[0], 200)
+            monitor.check(access, start + 72)
+            self.assertEqual(self.request("user", path, cookie=cookie)[1]["active"], [])
+
+    def test_named_market_widgets_and_layout_validation(self):
+        self.create_user("resident")
+        cookie = self.login("user", "resident")
+        previous = self.request("user", "/api/data", cookie=cookie)[1]
+        self.assertEqual(previous["assets"], [])
+        market_widget = {"id": "spot", "widget": "market-electricity-price", "name": "Spot price",
+                         "position": {"x": 3, "y": 2, "w": 6, "h": 3}}
+
+        def save(layout, revision=None):
+            return self.request("user", "/api/dashboard", {"layout": layout, "revision": revision},
+                                cookie=cookie)[0]
+
+        self.assertEqual(save([market_widget], previous["layout_revision"]), 200)
+        self.assertEqual(save([market_widget], previous["layout_revision"]), 409)
+        self.assertEqual(save([{**market_widget, "market": "unsupported"}]), 400)
+        self.assertEqual(save([{**market_widget, "position": {"x": 10, "y": 0, "w": 4, "h": 1}}]), 400)
+        self.assertEqual(save([market_widget, {**market_widget, "id": "overlap"}]), 400)
+        self.assertEqual(save([{**market_widget, "market": "FI", "display": "unknown"}]), 400)
+        configured = {**market_widget, "market": "FI", "display": "both", "show_current": False}
+        with patch.object(server, "MarketPrices") as feed:
+            feed.return_value.current.return_value = {"amount": -1.25, "status": "ready"}
+            forecast = {"days": [{"date": "2026-12-09"}, {"date": "2026-12-10"}]}
+            feed.return_value.view.return_value = forecast
+            self.assertEqual(save([configured]), 200)
+            dashboard = self.request("user", "/api/data", cookie=cookie)[1]
+            self.assertEqual(dashboard["layout"], [configured])
+            self.assertEqual(dashboard["prices"]["FI"]["amount"], -1.25)
+            self.assertEqual(dashboard["prices"]["FI"]["forecast"]["days"], forecast["days"])
+            feed.return_value.tick.assert_called_once()
+            feed.return_value.view.assert_called_once_with("FI", native_only=True)
+        self.assertEqual(save([{**market_widget, "widget": "room-temperature", "asset": "unknown"}]), 403)
+
+    def test_district_targets_and_ble_names(self):
+        ids = self.setup_assets()
+        resident = self.create_user("heating-user")
+        self.mutate("grant", user=resident, scope="asset", target=ids["district"], role="control")
+        cookie = self.login("user", "heating-user")
+        token = self.mutate("issue", asset=ids["district"])["token"]
+        address = "aa:bb:cc:01:02:03"
+        report = dict.fromkeys(protocol.REPORT_FIELDS)
+        report.update(nominal_c=21.5, revision=1, offset=2, writable=True, reduced=False, ble_enabled=True,
+                      ble_sensors=[{"address": address, "temperature_c": 23.1, "humidity_pct": 45, "age_s": 3}])
+        envelope = {"service": "rvd125-gateway-v3", "protocol_version": 3, "boot_id": 1}
+        self.assertEqual(self.exchange(token, {**envelope, **report, "sequence": 1,
+                                               "change_mask": protocol.REPORT_ALL})[0], 200)
+        name = {"asset": ids["district"], "address": address, "name": "Hallway"}
+        self.assertEqual(self.request("user", "/api/admin/district-ble-name", name, cookie=cookie)[0], 404)
+        self.mutate("district-ble-name", **name)
+        state = self.request("user", "/api/data", cookie=cookie)[1]["assets"][0]["status"]
+        self.assertEqual(state["set_c"], 22.5)
+        self.assertEqual(state["ble_sensors"][0]["name"], "Hallway")
+        asset = self.server.state.find("assets", ids["district"])
+        relay = self.server.state.adapter(asset).relay
+        self.assertEqual(relay.recent_ble(relay.seen + 597), [])
+        self.assertEqual(relay.recent_ble(relay.seen + 4)[0]["age_s"], 7)
+
+        def target(nominal, revision, value):
+            return self.request("user", "/api/command", {"asset": ids["district"], "key": "temperature",
+                "value": {"target_c": value, "nominal_c": nominal, "revision": revision}}, cookie=cookie)[0]
+
+        self.assertEqual(target(21.5, 1, 22.25), 400)
+        self.assertEqual(target(21, 1, 23), 409)
+        self.assertEqual(target(21.5, 0, 23), 409)
+        self.assertEqual(target(21.5, 1, 23), 202)
+        nominal_mask = 1 << protocol.REPORT_FIELDS.index("nominal_c")
+        self.assertEqual(self.exchange(token, {**envelope, "sequence": 2, "change_mask": nominal_mask,
+                                               "nominal_c": 22})[1]["change_mask"], 0)
+        self.assertEqual(relay.command["result"], "rejected")
+        code, _, _ = self.request("admin", "/api/admin/district-settings",
+                                  {"asset": ids["district"], "revision": 1, "reduced": True, "ble_enabled": False},
+                                  cookie=self.admin)
+        self.assertEqual(code, 202)
+        _, response = self.exchange(token, {**envelope, "sequence": 3, "change_mask": 0})
+        self.assertIs(response["command"]["reduced"], True)
+        self.assertIs(response["command"]["ble_enabled"], False)
+        report.update(nominal_c=22, revision=2, reduced=True, ble_enabled=False,
+                      ack=response["command"]["id"], result="gateway accepted")
+        self.assertEqual(self.exchange(token, {**envelope, **report, "sequence": 4,
+                                               "change_mask": protocol.REPORT_ALL})[0], 200)
+        state = self.request("user", "/api/data", cookie=cookie)[1]["assets"][0]["status"]
+        self.assertEqual((state["set_c"], state["ble_sensors"], state["writable"]), (None, [], False))
+        self.assertEqual(target(22, 2, 23), 409)
+
     def test_scopes_protocols_and_widgets(self):
         ids = self.setup_assets()
         resident = self.create_user("resident")
@@ -190,7 +378,7 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(self.exchange(district, {"probe": True, **envelope})[1]["asset_id"], ids["district"])
         self.assertEqual(self.exchange(district, {**envelope, "boot_id": 1, "sequence": 1, "change_mask": 0})[0], 428)
         full = dict.fromkeys(protocol.REPORT_FIELDS)
-        full.update(room_c=21.2, revision=1, nominal_c=22, writable=True)
+        full.update(room_c=21.2, revision=1, nominal_c=22, offset=0, writable=True)
         self.assertEqual(self.exchange(district, {**envelope, **full, "boot_id": 1, "sequence": 2,
                                                    "change_mask": protocol.REPORT_ALL})[0], 200)
         self.assertEqual(self.exchange(panasonic, {"probe": True}), (200, {"paired": True}))
@@ -201,7 +389,10 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(self.exchange(sensor, {"energy_kwh": 12.4})[0], 200)
         _, data, _ = self.request("user", "/api/data", cookie=cookie)
         self.assertNotIn(ids["district"], {asset["id"] for asset in data["assets"]})
-        self.assertEqual(self.request("user", "/api/command", {"asset": ids["district"], "key": "offset", "value": 1},
+        pump_status = next(asset["status"] for asset in data["assets"] if asset["id"] == ids["panasonic"])
+        self.assertIs(pump_status["power_on"], True)
+        self.assertEqual(pump_status["set_c"], 21)
+        self.assertEqual(self.request("user", "/api/command", {"asset": ids["district"], "key": "temperature", "value": {"target_c": 22.5, "nominal_c": 22, "revision": 1}},
                                       cookie=cookie)[0], 403)
         code, queued, _ = self.request("user", "/api/command",
                                       {"asset": ids["panasonic"], "key": "temperature", "value": 21.5}, cookie=cookie)
@@ -221,7 +412,7 @@ class ServerTest(unittest.TestCase):
         self.mutate("grant", user=manager, scope="entity", target=ids["building"], role="control")
         manager_cookie = self.login("user", "manager")
         code, heat, _ = self.request("user", "/api/command",
-                                     {"asset": ids["district"], "key": "offset", "value": 1}, cookie=manager_cookie)
+                                     {"asset": ids["district"], "key": "temperature", "value": {"target_c": 22.5, "nominal_c": 22, "revision": 1}}, cookie=manager_cookie)
         self.assertEqual(code, 202, heat)
         district_poll = {**envelope, "boot_id": 1, "sequence": 4, "change_mask": 0}
         district_command = self.exchange(district, district_poll)[1]["command"]

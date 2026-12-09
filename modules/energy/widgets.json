@@ -1,4 +1,5 @@
 [
   {"id":"electricity-consumption","label":"Electricity consumption","metric":"energy_kwh","unit":"kWh","decimals":2},
-  {"id":"electricity-price","label":"Electricity price","metric":"price_per_kwh","unit":"","decimals":3}
+  {"id":"electricity-price","label":"Meter-reported electricity price","metric":"price_per_kwh","unit":"","decimals":3},
+  {"id":"market-electricity-price","label":"Electricity market price","metric":"price_per_kwh","unit":"¢/kWh","decimals":2,"source":"market"}
 ]

@@ -2,6 +2,7 @@
 """Building management service behind an HTTPS reverse proxy."""
 import argparse
 from contextlib import closing
+from concurrent.futures import ThreadPoolExecutor
 import getpass
 import hashlib
 from http.cookies import CookieError, SimpleCookie
@@ -17,6 +18,13 @@ import sqlite3
 import sys
 import time
 from urllib.parse import urlsplit
+
+if __package__:
+    from .auth.market_prices import MARKETS, MarketPrices
+    from .temperature_alerts import TemperatureAlerts
+else:
+    from auth.market_prices import MARKETS, MarketPrices
+    from temperature_alerts import TemperatureAlerts
 
 ROOT = Path(__file__).resolve().parent
 COOKIES = {name: "__Host-bms-" + name for name in ("user", "admin", "pending")}
@@ -34,6 +42,14 @@ CREATE TABLE IF NOT EXISTS devices(id TEXT PRIMARY KEY, asset_id TEXT UNIQUE NOT
 CREATE TABLE IF NOT EXISTS grants(user_id TEXT REFERENCES accounts(id) ON DELETE CASCADE, scope TEXT, scope_id TEXT, role TEXT NOT NULL,
  PRIMARY KEY(user_id, scope, scope_id));
 CREATE TABLE IF NOT EXISTS dashboards(user_id TEXT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE, layout TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS panasonic_schedules(asset_id TEXT PRIMARY KEY REFERENCES assets(id), snapshot TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS temperature_alerts(
+ user_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+ asset_id TEXT NOT NULL REFERENCES assets(id),
+ settings TEXT NOT NULL, active TEXT NOT NULL, PRIMARY KEY(user_id, asset_id));
+CREATE TABLE IF NOT EXISTS district_ble_names (
+ asset_id TEXT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+ address TEXT NOT NULL, name TEXT NOT NULL, PRIMARY KEY(asset_id,address));
 CREATE TABLE IF NOT EXISTS samples(asset_id TEXT PRIMARY KEY REFERENCES assets(id), observed INTEGER, data TEXT);
 CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY, actor TEXT NOT NULL, asset TEXT NOT NULL,
  action TEXT NOT NULL, created INTEGER NOT NULL);
@@ -79,6 +95,9 @@ class State:
         self.modules = {}
         self.adapters = {}
         self.widgets = {}
+        self.market_executor = ThreadPoolExecutor(max_workers=2)
+        self.market_prices = {}
+        self.temperature_alerts = TemperatureAlerts(self)
         for entry in sorted(module_path.glob("*/__init__.py")):
             name = entry.parent.name
             spec = importlib.util.spec_from_file_location("bms_module_" + name, entry)
@@ -90,7 +109,8 @@ class State:
             self.modules[module.KIND] = module
         for path in [ROOT / "widgets/core.json", *sorted(widget_path.glob("*.json"))]:
             for widget in json.loads(path.read_text()):
-                if (set(widget) != {"id", "label", "metric", "unit", "decimals"}
+                if (set(widget) - {"source"} != {"id", "label", "metric", "unit", "decimals"}
+                        or widget.get("source", "asset") not in ("asset", "market")
                         or any(not isinstance(widget[key], str) for key in ("id", "label", "metric", "unit"))
                         or type(widget["decimals"]) is not int or not 0 <= widget["decimals"] <= 6
                         or widget["id"] in self.widgets):
@@ -122,13 +142,24 @@ class State:
         if module is None:
             return None
         if asset["id"] not in self.adapters:
-            self.adapters[asset["id"]] = module.Adapter()
+            adapter = module.Adapter()
+            if asset["kind"] == "panasonic":
+                snapshot = self.one("SELECT snapshot FROM panasonic_schedules WHERE asset_id=?", asset["id"])
+                if snapshot:
+                    adapter.relay.saved_schedule = json.loads(snapshot["snapshot"])
+            self.adapters[asset["id"]] = adapter
         return self.adapters[asset["id"]]
 
     def asset_status(self, asset):
         relay = self.adapter(asset)
         if relay:
-            return relay.status(time.monotonic())
+            status = relay.status(time.monotonic())
+            if asset["kind"] == "district":
+                names = {row["address"]: row["name"] for row in self.rows(
+                    "SELECT address,name FROM district_ble_names WHERE asset_id=?", asset["id"])}
+                for sensor in status["ble_sensors"]:
+                    sensor["name"] = names.get(sensor["address"], sensor["address"])
+            return status
         sample = self.one("SELECT * FROM samples WHERE asset_id=?", asset["id"])
         if asset["kind"] == "sensor" and sample and time.time() - sample["observed"] < 900:
             return {**json.loads(sample["data"]), "online": True, "observed": sample["observed"]}
@@ -149,28 +180,90 @@ class State:
             return 200, {"accepted": True}
         adapter = self.adapter(asset)
         require(adapter, "Equipment module unavailable", 503)
-        return adapter.exchange(body, time.monotonic(), device["id"], asset["id"])
+        if asset["kind"] != "panasonic":
+            return adapter.exchange(body, time.monotonic(), device["id"], asset["id"])
+        before = adapter.relay.saved_schedule
+        status, result = adapter.exchange(body, time.monotonic(), device["id"], asset["id"])
+        after = adapter.relay.saved_schedule
+        if after is not None and before is not after:
+            self.db.execute("INSERT OR REPLACE INTO panasonic_schedules VALUES(?,?)",
+                            (asset["id"], json.dumps(after)))
+        return status, result
 
     def admin_data(self):
         return {
             "users": self.rows("SELECT id,username FROM accounts ORDER BY username"),
             "entities": self.rows("SELECT * FROM entities ORDER BY name"),
             "assets": self.rows("SELECT * FROM assets ORDER BY name"),
+            "district": {asset["id"]: self.asset_status(asset) for asset in
+                         self.rows("SELECT * FROM assets WHERE kind='district' ORDER BY name")},
             "devices": self.rows("SELECT id,asset_id,token IS NOT NULL AS active FROM devices"),
             "grants": self.rows("SELECT * FROM grants"),
             "kinds": {"sensor": "Sensor or meter", **{k: m.TITLE for k, m in self.modules.items()}},
             "audit": self.rows("SELECT * FROM audit ORDER BY id DESC LIMIT 50"),
         }
 
+    def district_admin(self, action, body, actor):
+        asset = self.find("assets", body.get("asset"))
+        require(asset and asset["kind"] == "district", "Select a district heating asset", 404)
+        adapter = self.adapter(asset)
+        require(adapter, "Controller unavailable", 409)
+        if action == "district-ble-name":
+            address = body.get("address")
+            status = self.asset_status(asset)
+            require(any(sensor["address"] == address for sensor in status["ble_sensors"]),
+                    "Wait for a recent advertisement before naming this sensor", 409)
+            name = label(body.get("name"))
+            require(len(name) <= 48 and name.isprintable(), "Enter a sensor name with 1 to 48 printable characters")
+            self.db.execute("""INSERT INTO district_ble_names VALUES(?,?,?)
+                            ON CONFLICT(asset_id,address) DO UPDATE SET name=excluded.name""",
+                            (asset["id"], address, name))
+            return 200, {"saved": True}
+        settings = {key: value for key, value in body.items() if key != "asset"}
+        code, result = adapter.configure(settings, time.monotonic())
+        if code == 202:
+            self.db.execute("INSERT INTO audit(actor,asset,action,created) VALUES(?,?,?,?)",
+                            (actor["username"], asset["id"], json.dumps({**settings, "command": result["id"]}),
+                             int(time.time())))
+        return code, result
+
     def admin_change(self, action, body, actor):
         new_id = identifier()
-        if action == "entity":
+        if action in ("entity", "update-entity"):
+            entity = None
+            if action == "update-entity":
+                entity = self.find("entities", body.get("id"))
+                require(entity, "Select an existing entity", 404)
             kind, parent = body.get("kind"), body.get("parent") or None
             require(isinstance(kind, str) and (kind == "organization" or kind in PARENTS), "Select an entity type")
             record = self.find("entities", parent)
             require((kind == "organization" and parent is None) or
                     (record and record["kind"] in PARENTS.get(kind, set())), "Select an allowed parent")
-            self.db.execute("INSERT INTO entities VALUES(?,?,?,?)", (new_id, kind, label(body.get("name")), parent))
+            name = label(body.get("name"))
+            if entity:
+                ancestor = record
+                while ancestor:
+                    require(ancestor["id"] != entity["id"], "Select a parent outside this entity’s branch")
+                    ancestor = self.find("entities", ancestor["parent_id"])
+                children = self.rows("SELECT kind FROM entities WHERE parent_id=?", entity["id"])
+                require(all(kind in PARENTS.get(child["kind"], ()) for child in children),
+                        "Move incompatible child entities before changing this type", 409)
+                if kind == "organization":
+                    require(not self.one("SELECT 1 FROM assets WHERE entity_id=?", entity["id"]),
+                            "Move assigned assets before changing to an organization", 409)
+                self.db.execute("UPDATE entities SET kind=?, name=?, parent_id=? WHERE id=?",
+                                (kind, name, parent, entity["id"]))
+            else:
+                self.db.execute("INSERT INTO entities VALUES(?,?,?,?)", (new_id, kind, name, parent))
+        elif action == "delete-entity":
+            entity = self.find("entities", body.get("id"))
+            require(entity, "Select an existing entity", 404)
+            deleted = self.db.execute(
+                """DELETE FROM entities WHERE id=?
+                   AND NOT EXISTS (SELECT 1 FROM entities WHERE parent_id=?)
+                   AND NOT EXISTS (SELECT 1 FROM assets WHERE entity_id=?)""", (entity["id"],) * 3)
+            require(deleted.rowcount, "Move child entities and assigned assets before deleting this entity", 409)
+            self.db.execute("DELETE FROM grants WHERE scope='entity' AND scope_id=?", (entity["id"],))
         elif action in ("asset", "move"):
             entity = self.find("entities", body.get("entity"))
             require(entity and entity["kind"] != "organization", "Select a location or space")
@@ -242,26 +335,102 @@ class State:
                 first = next((asset for asset in assets if metric in asset["metrics"]), None)
                 if first:
                     layout.append({"id": widget_id, "widget": widget_id, "asset": first["id"]})
+        market_names = {code: name for code, (name, _) in MARKETS.items() if code != "none"}
+        prices = {}
+        forecast_markets = {item.get("market") for item in layout
+                            if item.get("display") in ("chart", "table", "both")}
+        for item in layout:
+            widget = self.widgets.get(item["widget"])
+            market = item.get("market")
+            if not widget or widget.get("source") != "market" or market not in market_names or market in prices:
+                continue
+            if market not in self.market_prices:
+                self.market_prices[market] = MarketPrices(self.market_executor)
+            feed = self.market_prices[market]
+            feed.tick(market, time.monotonic())
+            prices[market] = feed.current(market, time.time())
+            if market in forecast_markets:
+                prices[market]["forecast"] = {**feed.view(market, native_only=True), "timestamp": int(time.time())}
         return {"entities": [entity for entity in all_entities if entity["id"] in visible],
-                "assets": assets, "widgets": list(self.widgets.values()), "layout": layout}
+                "assets": assets, "widgets": list(self.widgets.values()), "layout": layout,
+                "layout_revision": digest(saved["layout"] if saved else ""), "markets": market_names, "prices": prices}
 
-    def save_dashboard(self, user, layout):
+    def save_dashboard(self, user, layout, revision=None):
         require(isinstance(layout, list) and len(layout) <= 40, "Use up to 40 widgets")
         previous = self.one("SELECT layout FROM dashboards WHERE user_id=?", user["id"])
-        existing = json.loads(previous["layout"]) if previous else []
-        for item in layout:
-            require(isinstance(item, dict) and set(item) == {"id", "widget", "asset"} and
-                    all(isinstance(value, str) and len(value) <= 120 for value in item.values()), "Invalid widget")
-            if item in existing:
-                continue
-            asset = self.find("assets", item["asset"])
-            require(asset and self.permission(user, asset["entity_id"], asset["id"]), "Asset not available", 403)
+        raw = previous["layout"] if previous else ""
+        require(revision is None or revision == digest(raw),
+                "The dashboard changed in another tab. Refresh before saving.", 409)
+        existing = {item["id"]: item for item in json.loads(raw)} if raw else {}
+        saved = []
+        boxes = []
+        for index, item in enumerate(layout):
+            require(isinstance(item, dict) and {"id", "widget"} <= item.keys() and
+                    item.keys() <= {"id", "widget", "name", "asset", "market", "position", "display", "show_current"} and
+                    all(isinstance(item[key], str) and 0 < len(item[key]) <= 120 for key in ("id", "widget")),
+                    "Invalid widget")
+            item = dict(item)
+            if "name" in item:
+                item["name"] = label(item["name"])
+            asset_id, market = item.get("asset", ""), item.get("market", "")
+            require(all(isinstance(value, str) and len(value) <= 120 for value in (asset_id, market)),
+                    "Invalid widget source")
             widget = self.widgets.get(item["widget"])
-            module = self.modules.get(asset["kind"])
-            metrics = module.METRICS if module else SENSOR_METRICS if asset["kind"] == "sensor" else ()
-            require(widget and widget["metric"] in metrics, "Widget unavailable for this asset")
-        require(len({item["id"] for item in layout}) == len(layout), "Duplicate dashboard widget")
-        self.db.execute("INSERT OR REPLACE INTO dashboards VALUES(?,?)", (user["id"], json.dumps(layout)))
+            prior = existing.get(item["id"], {})
+            unchanged = (item["widget"] == prior.get("widget") and asset_id == prior.get("asset", "")
+                         and market == prior.get("market", ""))
+            require(widget or unchanged, "Unknown widget type")
+            source = widget.get("source", "asset") if widget else ("market" if market else "asset")
+            if "show_current" in item:
+                require(source == "market" and type(item["show_current"]) is bool, "Invalid current price option")
+            if "display" in item:
+                require(source == "market" and item["display"] in ("spot", "chart", "table", "both"),
+                        "Select a supported price display")
+            if source == "market":
+                require(not asset_id and (not market or market in MARKETS and market != "none"), "Select a supported market")
+            else:
+                require(not market, "This widget uses an asset")
+                if asset_id and not unchanged:
+                    asset = self.find("assets", asset_id)
+                    require(asset and self.permission(user, asset["entity_id"], asset_id), "Asset not available", 403)
+                    module = self.modules.get(asset["kind"])
+                    metrics = module.METRICS if module else SENSOR_METRICS if asset["kind"] == "sensor" else ()
+                    require(widget["metric"] in metrics, "Widget unavailable for this asset")
+
+            position = item.get("position", {"x": index % 3 * 4, "y": index // 3 * 2, "w": 4, "h": 2})
+            require(isinstance(position, dict) and position.keys() == {"x", "y", "w", "h"}
+                    and all(type(value) is int for value in position.values()), "Invalid widget position")
+            x, y, w, h = (position[key] for key in ("x", "y", "w", "h"))
+            require(0 <= x and 2 <= w and x + w <= 12 and 0 <= y and 1 <= h <= 12 and y + h <= 120,
+                    "Widget position or size is outside the dashboard")
+            require(not any(x < ox + ow and ox < x + w and y < oy + oh and oy < y + h for ox, oy, ow, oh in boxes),
+                    "Widgets cannot overlap")
+            boxes.append((x, y, w, h))
+            saved.append(item)
+        require(len({item["id"] for item in saved}) == len(saved), "Duplicate dashboard widget")
+        self.db.execute("INSERT OR REPLACE INTO dashboards VALUES(?,?)", (user["id"], json.dumps(saved)))
+
+    def panasonic_feature(self, user, asset_id, feature, settings=None):
+        asset = self.find("assets", asset_id)
+        allowed = self.permission(user, asset["entity_id"], asset_id) if asset else 0
+        require(allowed and asset["kind"] == "panasonic", "Heat pump not available", 404)
+        adapter = self.adapter(asset)
+        require(adapter, "Panasonic module unavailable", 503)
+        if feature == "temperature-alerts":
+            if settings is not None:
+                try:
+                    self.temperature_alerts.save(user, asset, adapter, settings)
+                except ValueError as exc:
+                    raise RequestError(400, str(exc)) from exc
+            return 200, self.temperature_alerts.view(user, asset, adapter)
+        now = time.monotonic()
+        if settings is not None:
+            require(allowed == 2, "Control access required", 403)
+            try:
+                return adapter.save_schedule(settings, now)
+            except ValueError as exc:
+                raise RequestError(400, str(exc)) from exc
+        return 200, {**adapter.schedule_status(now), "can_edit": allowed == 2}
 
     def send_command(self, user, body):
         asset = self.find("assets", body.get("asset"))
@@ -359,6 +528,12 @@ class Handler(BaseHTTPRequestHandler):
         require(owner, "Sign in to continue", 401)
         user = ({"id": "admin", "username": "Administrator", "admin": True} if portal == "admin" else
                 {"id": owner, "username": access.account(owner, by_id=True)["username"], "admin": False})
+        if portal == "user":
+            feature = re.fullmatch(r"/api/(schedule|temperature-alerts)/([0-9a-f]{32})", path)
+            if feature:
+                name, asset_id = feature.groups()
+                code, result = state.panasonic_feature(user, asset_id, name, body if method == "POST" else None)
+                return code, result, None
         if method == "GET":
             if path == "/api/account":
                 return 200, user, None
@@ -366,10 +541,12 @@ class Handler(BaseHTTPRequestHandler):
                 data = state.admin_data() if portal == "admin" else state.user_data(user)
                 return 200, data, None
         if method == "POST":
+            if portal == "admin" and path in {"/api/admin/district-settings", "/api/admin/district-ble-name"}:
+                return (*state.district_admin(path.removeprefix("/api/admin/"), body, user), None)
             if portal == "admin" and path.startswith("/api/admin/"):
                 return 200, state.admin_change(path.removeprefix("/api/admin/"), body, user), None
             if portal == "user" and path == "/api/dashboard":
-                state.save_dashboard(user, body.get("layout"))
+                state.save_dashboard(user, body.get("layout"), body.get("revision"))
                 return 200, {"saved": True}, None
             if portal == "user" and path == "/api/command":
                 return (*state.send_command(user, body), None)
@@ -377,7 +554,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def dispatch(self, method):
         files = {"/": ("index.html", "text/html; charset=utf-8"),
+                 "/system-settings": ("index.html", "text/html; charset=utf-8"),
                  "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+                 "/panasonic-ui.js": ("panasonic-ui.js", "text/javascript; charset=utf-8"),
                  "/style.css": ("style.css", "text/css; charset=utf-8"),
                  "/auth.js": ("auth.js", "text/javascript; charset=utf-8"),
                  "/vendor/altcha.min.js": ("vendor/altcha.min.js", "text/javascript; charset=utf-8")}
@@ -388,7 +567,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(404, {"error": "Unknown page"})
             html = (ROOT / "web/auth.html").read_text().replace("PORTAL_ROLE", portal)
             return self.reply(200, html.encode(), "text/html; charset=utf-8")
-        if method == "GET" and path in files and self.headers.get("Host", "").lower() in self.server.hosts:
+        if method == "GET" and path == "/system-settings" and portal != "admin":
+            return self.reply(404, {"error": "Unknown page"})
+        if method == "GET" and path in files and portal:
             file, mime = files[path]
             return self.reply(200, (ROOT / "web" / file).read_bytes(), mime)
         try:
@@ -412,6 +593,7 @@ class Handler(BaseHTTPRequestHandler):
 class PortalServer(HTTPServer):
     def service_actions(self):
         self.access.cleanup()
+        self.state.temperature_alerts.check(self.access, time.monotonic())
 
 
 def main():
@@ -451,7 +633,7 @@ def main():
         parser.error("Configure two distinct hostnames in BMS_USER_HOST and BMS_ADMIN_HOST")
     access = Access(args.database, config["admin_hash"], "https://" + hosts[0], "https://" + hosts[1], config["key"])
     access.conn.execute("PRAGMA foreign_keys=ON")
-    with closing(access.conn), closing(state.db), PortalServer(("127.0.0.1", int(os.environ.get("BMS_PORT", "8795"))), Handler) as server:
+    with state.market_executor, closing(access.conn), closing(state.db), PortalServer(("127.0.0.1", int(os.environ.get("BMS_PORT", "8795"))), Handler) as server:
         server.hosts = dict(zip(hosts, ("user", "admin")))
         server.state = state
         server.access = access

@@ -139,7 +139,16 @@ function view(title, signedIn = false) {
     document.getElementById("heading").textContent = title;
     document.getElementById("navigation").hidden = !signedIn || admin;
     document.getElementById("admin-navigation").hidden = !signedIn || !admin;
-    document.querySelector("[data-sign-out]").hidden = !signedIn;
+    document.getElementById("auth-sidebar").hidden = !signedIn;
+    document.getElementById("auth-layout").classList.toggle("shell", signedIn);
+    if (admin) {
+        document.getElementById("auth-username").textContent = "Administrator";
+        const section = location.pathname === "/users" ? "users" : "settings";
+        for (const link of document.querySelectorAll("#admin-navigation [data-section]")) {
+            if (link.dataset.section === section) link.setAttribute("aria-current", "page");
+            else link.removeAttribute("aria-current");
+        }
+    }
     content.replaceChildren();
     message("");
 }
@@ -379,7 +388,7 @@ async function adminLoginAccess() {
 async function account() {
     const details = await api("account");
     view("Account security", true);
-    content.append(node("p", "Signed in as " + details.username));
+    document.getElementById("auth-username").textContent = details.username;
     const refresh = async (action, data, confirmation) => {
         await api(action, data);
         await account();
@@ -432,10 +441,11 @@ async function account() {
 }
 
 (async () => {
-    document.querySelector("[data-sign-out]").onclick = async () => {
+    const signOut = document.querySelector("[data-sign-out]");
+    signOut.onclick = () => run(signOut, async () => {
         await api("logout");
         location.replace("/login");
-    };
+    });
     try {
         if (location.pathname === "/login") login();
         else if (!admin) await account();
