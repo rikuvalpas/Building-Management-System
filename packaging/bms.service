@@ -1,0 +1,23 @@
+[Unit]
+Description=Building Management System
+After=network.target
+ConditionPathExists=/etc/bms/server.env
+
+[Service]
+Type=simple
+User=bms
+Group=bms
+EnvironmentFile=/etc/bms/server.env
+ExecStart=/usr/bin/python3 -B /usr/share/bms/server.py
+StateDirectory=bms
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

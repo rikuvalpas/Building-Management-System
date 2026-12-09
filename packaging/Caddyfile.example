@@ -1,0 +1,5 @@
+buildings.example.com, buildings-admin.example.com {
+    reverse_proxy 127.0.0.1:8795 {
+        header_up X-BMS-Client {remote_host}
+    }
+}
