@@ -39,6 +39,9 @@ CREATE TABLE IF NOT EXISTS assets(id TEXT PRIMARY KEY, kind TEXT NOT NULL, name 
  entity_id TEXT NOT NULL REFERENCES entities(id));
 CREATE TABLE IF NOT EXISTS devices(id TEXT PRIMARY KEY, asset_id TEXT UNIQUE NOT NULL REFERENCES assets(id),
  token TEXT UNIQUE);
+CREATE TABLE IF NOT EXISTS device_credentials (
+ device_id TEXT PRIMARY KEY REFERENCES devices(id) ON DELETE CASCADE,
+ encrypted_token TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS grants(user_id TEXT REFERENCES accounts(id) ON DELETE CASCADE, scope TEXT, scope_id TEXT, role TEXT NOT NULL,
  PRIMARY KEY(user_id, scope, scope_id));
 CREATE TABLE IF NOT EXISTS dashboards(user_id TEXT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE, layout TEXT NOT NULL);
@@ -92,6 +95,7 @@ class State:
             self.db.executescript("BEGIN IMMEDIATE; DROP TABLE dashboards; DROP TABLE grants; "
                                   "DROP TABLE sessions; DROP TABLE users; COMMIT;")
         self.db.executescript(SCHEMA)
+        self.device_cipher = None
         self.modules = {}
         self.adapters = {}
         self.widgets = {}
@@ -197,7 +201,9 @@ class State:
             "assets": self.rows("SELECT * FROM assets ORDER BY name"),
             "district": {asset["id"]: self.asset_status(asset) for asset in
                          self.rows("SELECT * FROM assets WHERE kind='district' ORDER BY name")},
-            "devices": self.rows("SELECT id,asset_id,token IS NOT NULL AS active FROM devices"),
+            "devices": self.rows("""SELECT devices.id,asset_id,token IS NOT NULL AS active,
+                                          token IS NOT NULL AND device_id IS NOT NULL AS revealable
+                                   FROM devices LEFT JOIN device_credentials ON device_id=devices.id"""),
             "grants": self.rows("SELECT * FROM grants"),
             "kinds": {"sensor": "Sensor or meter", **{k: m.TITLE for k, m in self.modules.items()}},
             "audit": self.rows("SELECT * FROM audit ORDER BY id DESC LIMIT 50"),
@@ -286,19 +292,39 @@ class State:
                 self.db.execute("INSERT OR REPLACE INTO grants VALUES(?,?,?,?)", (*values, body["role"]))
             else:
                 self.db.execute("DELETE FROM grants WHERE user_id=? AND scope=? AND scope_id=?", values)
-        elif action in ("issue", "revoke-device"):
+        elif action in ("issue", "revoke-device", "reveal-device"):
             asset = self.find("assets", body.get("asset"))
             require(asset, "Select an asset")
             old = self.one("SELECT * FROM devices WHERE asset_id=?", asset["id"])
+            if action == "reveal-device":
+                from cryptography.fernet import InvalidToken
+
+                require(old and old["token"], "No active token for this asset", 404)
+                stored = self.one("SELECT encrypted_token FROM device_credentials WHERE device_id=?", old["id"])
+                require(stored, "This token was stored as a hash. Issue a replacement to make it viewable.", 409)
+                require(self.device_cipher, "Token encryption is unavailable", 503)
+                try:
+                    token = self.device_cipher.decrypt(stored["encrypted_token"].encode()).decode("ascii")
+                except (InvalidToken, UnicodeError):
+                    raise RequestError(409, "The stored token cannot be decrypted. Issue a replacement.") from None
+                require(re.fullmatch(r"[0-9a-f]{64}", token) and digest(token) == old["token"],
+                        "The stored token does not match this device. Issue a replacement.", 409)
+                return {"token": token, "device": old["id"]}
             if action == "revoke-device":
                 require(old, "Register the device first")
+                self.db.execute("DELETE FROM device_credentials WHERE device_id=?", (old["id"],))
                 self.db.execute("UPDATE devices SET token=NULL WHERE id=?", (old["id"],))
                 self.adapters.pop(asset["id"], None)
             else:
+                require(self.device_cipher, "Token encryption is unavailable", 503)
                 token = secrets.token_hex(32)
+                encrypted = self.device_cipher.encrypt(token.encode()).decode()
                 device_id = old["id"] if old else new_id
                 self.db.execute("INSERT INTO devices VALUES(?,?,?) ON CONFLICT(asset_id) DO UPDATE SET token=excluded.token",
                                 (device_id, asset["id"], digest(token)))
+                self.db.execute("""INSERT INTO device_credentials VALUES(?,?)
+                                ON CONFLICT(device_id) DO UPDATE SET encrypted_token=excluded.encrypted_token""",
+                                (device_id, encrypted))
                 self.adapters.pop(asset["id"], None)
                 return {"token": token, "device": device_id}
         else:
@@ -633,6 +659,7 @@ def main():
         parser.error("Configure two distinct hostnames in BMS_USER_HOST and BMS_ADMIN_HOST")
     access = Access(args.database, config["admin_hash"], "https://" + hosts[0], "https://" + hosts[1], config["key"])
     access.conn.execute("PRAGMA foreign_keys=ON")
+    state.device_cipher = access.cipher
     with state.market_executor, closing(access.conn), closing(state.db), PortalServer(("127.0.0.1", int(os.environ.get("BMS_PORT", "8795"))), Handler) as server:
         server.hosts = dict(zip(hosts, ("user", "admin")))
         server.state = state

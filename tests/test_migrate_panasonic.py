@@ -49,26 +49,28 @@ class MigrationTest(unittest.TestCase):
                 with state.db:
                     state.db.execute("INSERT INTO entities VALUES('room','room','Room',NULL)")
                     state.db.execute("INSERT INTO assets VALUES('pump','panasonic','Heat pump','room')")
-            accounts, token_hash, source_smtp, omitted = source_data(args)
+            accounts, source_token, source_smtp, omitted = source_data(args)
             self.assertEqual(omitted, 1)
-            self.assertEqual(import_data(args, accounts, token_hash, source_smtp), (1, 0, True, True))
+            self.assertEqual(import_data(args, accounts, source_token, source_smtp), (1, 0, True, True))
             self.assertIsNone(new.account("resident"))
             if create_asset:
                 self.assertIsNone(state.one("SELECT id FROM assets"))
                 self.assertIsNone(state.one("SELECT id FROM entities"))
             args.apply = True
-            import_data(args, accounts, token_hash, source_smtp)
+            import_data(args, accounts, source_token, source_smtp)
             account = new.account("resident")
             self.assertEqual((account["id"], account["password"]), (user_id, hashed))
             del settings["passkey"]
             self.assertEqual(new.config(account), settings)
             self.assertEqual(new.smtp(), smtp)
             self.assertEqual(state.one("SELECT token FROM devices")["token"], digest(token))
+            encrypted = state.one("SELECT encrypted_token FROM device_credentials")["encrypted_token"]
+            self.assertEqual(new.cipher.decrypt(encrypted.encode()).decode(), token)
             self.assertEqual(state.one("SELECT role FROM grants")["role"], "control")
-            self.assertEqual(import_data(args, accounts, token_hash, source_smtp), (0, 1, False, False))
+            self.assertEqual(import_data(args, accounts, source_token, source_smtp), (0, 1, False, False))
             self.assertEqual(state.one("SELECT count(*) AS n FROM assets")["n"], 1)
             self.assertEqual(state.one("SELECT id FROM assets")["id"], state.one("SELECT scope_id FROM grants")["scope_id"])
             with state.db:
                 state.db.execute("UPDATE devices SET token=NULL")
             with self.assertRaises(MigrationError):
-                import_data(args, accounts, token_hash, source_smtp)
+                import_data(args, accounts, source_token, source_smtp)

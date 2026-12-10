@@ -81,13 +81,14 @@ def source_data(args):
         if token and (not isinstance(token, str) or not re.fullmatch(r"[0-9a-f]{64}", token)):
             raise MigrationError("The Panasonic device token is not a supported 64-character hex credential")
         smtp = singleton("smtp")
-    return accounts, hashlib.sha256(token.encode()).hexdigest() if token else None, smtp, passkeys_omitted
+    return accounts, token or None, smtp, passkeys_omitted
 
 
-def import_data(args, accounts, token_hash, smtp):
+def import_data(args, accounts, token, smtp):
     from cryptography.fernet import Fernet
     config = json.loads(args.bms_db.with_name("auth.json").read_text())
     cipher = Fernet(config["key"].encode())
+    token_hash = hashlib.sha256(token.encode()).hexdigest() if token else None
 
     def encrypt(data):
         return cipher.encrypt(json.dumps(data).encode()).decode()
@@ -122,13 +123,15 @@ def import_data(args, accounts, token_hash, smtp):
         if not existing_smtp and not import_smtp and any(settings.get("email") for _, _, _, settings in pending_users):
             raise MigrationError("Configure BMS SMTP before importing accounts with email MFA")
 
+        device_id = None
         register_device = False
         if token_hash:
-            device = target.execute("SELECT asset_id,token FROM devices WHERE asset_id=? OR token=?",
+            device = target.execute("SELECT id,asset_id,token FROM devices WHERE asset_id=? OR token=?",
                                     (asset_id, token_hash)).fetchall()
             if device and (len(device) != 1 or device[0]["asset_id"] != asset_id or device[0]["token"] != token_hash):
                 raise MigrationError("Device credential conflicts with an existing BMS registration. No token was changed")
             register_device = not device
+            device_id = uuid.uuid4().hex if register_device else device[0]["id"]
 
         if args.apply:
             if create_asset:
@@ -148,7 +151,10 @@ def import_data(args, accounts, token_hash, smtp):
                 target.execute("INSERT INTO smtp VALUES(1,?)", (encrypt(smtp),))
             if register_device:
                 target.execute("INSERT INTO devices(id,asset_id,token) VALUES(?,?,?)",
-                               (uuid.uuid4().hex, asset_id, token_hash))
+                               (device_id, asset_id, token_hash))
+            if device_id:
+                target.execute("INSERT INTO device_credentials VALUES(?,?) ON CONFLICT(device_id) DO NOTHING",
+                               (device_id, cipher.encrypt(token.encode()).decode()))
         if asset_name is not None:
             status = ("created" if args.apply else "would create") if create_asset else "already exists"
             print(f"Panasonic asset: {asset_name} ({asset_id}) — {status}.")
@@ -171,7 +177,7 @@ def main():
     try:
         if args.panasonic_db.samefile(args.bms_db):
             raise MigrationError("Source and destination databases must be different files")
-        accounts, token_hash, smtp, omitted = source_data(args)
+        accounts, token, smtp, omitted = source_data(args)
         if args.as_user:
             if os.geteuid() != 0:
                 raise MigrationError("--as-user requires root to switch OS users")
@@ -186,13 +192,13 @@ def main():
             os.setuid(owner.pw_uid)
         if args.apply and os.geteuid() != args.bms_db.stat().st_uid:
             raise MigrationError("Run --apply as the owner of the destination database or use --as-user")
-        new, existing, register, import_smtp = import_data(args, accounts, token_hash, smtp)
+        new, existing, register, import_smtp = import_data(args, accounts, token, smtp)
     except (MigrationError, OSError, sqlite3.Error, ValueError, ImportError, KeyError) as exc:
         print(f"Migration stopped: {exc}", file=sys.stderr)
         return 1
     print("Applied." if args.apply else "Dry run. No changes written.")
     print(f"New accounts: {new} ({args.role} access to selected asset); already imported: {existing}.")
-    token_status = "import" if register else "already registered" if token_hash else "no source token found"
+    token_status = "import" if register else "already registered" if token else "no source token found"
     print(f"Device credential: {token_status}. Source passkeys omitted: {omitted}.")
     if import_smtp:
         print("Panasonic SMTP credentials selected for migration.")

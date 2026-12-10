@@ -266,21 +266,39 @@ function adminPage() {
   }
   if (tab === "District heating") return districtSettings();
   if (tab === "Device tokens") {
-    const output = h("pre", {class: "token", hidden: true});
+    const tokenText = h("pre", {class: "token"});
+    const tokenDisplay = h("div", {id: "device-token-display", hidden: true}, tokenText,
+      button("Hide token", () => {
+        tokenText.textContent = "";
+        tokenDisplay.hidden = true;
+      }));
+    function showToken(display, token) {
+      if (!display?.isConnected) return;
+      display.querySelector("pre").textContent = token;
+      display.hidden = false;
+      display.scrollIntoView({block: "nearest"});
+    }
     return h("div", {class: "stack"}, panel("Pair a device",
       h("p", {class: "muted"}, "Issuing a token replaces any existing token for the selected asset."),
       form([field("Asset", select("asset", assets))], "Issue token", async values => {
-        const result = await mutate("issue", values, false);
-        output.hidden = false;
-        output.textContent = "Device token\n" + result.token;
-      }), output),
-      panel("Registered devices", table(["Asset", "Credential", "Action"], data.devices.map(device => [
+        const result = await mutate("issue", values);
+        showToken(document.getElementById("device-token-display"), result.token);
+      })),
+      panel("Registered devices", table(["Asset", "Credential", "Actions"], data.devices.map(device => [
         data.assets.find(asset => asset.id === device.asset_id)?.name,
-        device.active ? "Active" : "Revoked",
-        device.active ? button("Revoke", async () => {
-          try { await mutate("revoke-device", {asset: device.asset_id}); } catch (error) { message(error.message); }
-        }) : "—"
-      ]), "No devices registered.")));
+        !device.active ? "Revoked" : device.revealable ? "Active" : "Active · stored as hash",
+        device.active ? h("div", {class: "row-actions"},
+          device.revealable ? button("View token", async () => {
+            try {
+              const result = await api("admin/reveal-device", {asset: device.asset_id});
+              showToken(tokenDisplay, result.token);
+            } catch (error) { message(error.message); }
+          }) : null,
+          button("Revoke", async () => {
+            try { await mutate("revoke-device", {asset: device.asset_id}); }
+            catch (error) { message(error.message); }
+          })) : "—"
+      ]), "No devices registered."), tokenDisplay));
   }
   if (tab === "System Settings") {
     return h("div", {class: "grid"},

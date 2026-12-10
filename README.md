@@ -7,8 +7,8 @@ One Python service and SQLite database serve two HTTPS hostnames. Users sign in 
 Build the four architecture-independent packages with `python3 packaging/build.py`, or use the packages in `dist/`.
 
 ```sh
-sudo apt install ./dist/bms-server_0.5.1_all.deb ./dist/bms-district_0.5.1_all.deb \
-  ./dist/bms-panasonic_0.5.1_all.deb ./dist/bms-widget-energy_0.5.1_all.deb
+sudo apt install ./dist/bms-server_0.5.2_all.deb ./dist/bms-district_0.5.2_all.deb \
+  ./dist/bms-panasonic_0.5.2_all.deb ./dist/bms-widget-energy_0.5.2_all.deb
 sudo install -d -m 0755 /etc/bms
 sudo install -m 0644 /usr/share/bms/examples/server.env /etc/bms/server.env
 sudoedit /etc/bms/server.env
@@ -86,7 +86,7 @@ Version 0.2.0 upgrades an empty 0.1.x account database in place and keeps existi
 
 ## Pair equipment
 
-Install the relevant equipment package, then restart `bms` to load it. In **Equipment → Device tokens**, issue a token and copy it to the controller's pairing settings. Tokens are displayed when issued and are stored as hashes. Issue a new token to rotate a credential.
+Install the relevant equipment package, then restart `bms` to load it. In **Equipment → Device tokens**, issue a token and copy it to the controller's pairing settings. Select **View token** to reveal an active token issued or imported by 0.5.2. BMS uses a hash to authenticate the device and encrypts a separate copy for administrator viewing. Older hash-only tokens remain valid. Issue a replacement and re-pair the device if you need a viewable token.
 
 - **District heating** uses the user hostname and `/device/exchange`. The adapter supports RVD125 protocol 2 and protocol 3, including the v3 pairing probe and resync. The building controller continues to operate locally through the BSB-LAN gateway. The user site shows the room target in °C and offers a temperature roller with half-degree adjustments within ±3 °C of the Siemens comfort temperature. Reduced mode disables normal target changes. Recent BTHome BLE readings include temperature, humidity, and sample age. Under **Equipment → District heating**, administrators can enable BLE reception, name sensors per asset, and change the gateway’s room feedback settings. BLE readings are for monitoring. The gateway must already support pairing or be configured with the URL and token in its firmware.
 - **Panasonic** uses the same URL and accepts the existing pairing probe, full and incremental reports, and firmware command acknowledgments. The user site has a power switch and a horizontal target-temperature roller in 0.5 °C increments. Choose a temperature and select **Apply temperature**. Power uses the state reported by the controller, and controls pause while a command awaits confirmation. The original standalone portal's market and sensor configuration editors are outside this release.

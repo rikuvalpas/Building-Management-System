@@ -54,6 +54,7 @@ class ServerTest(unittest.TestCase):
                         "https://admin.test", Fernet.generate_key().decode())
         self.addCleanup(access.conn.close)
         access.conn.execute("PRAGMA foreign_keys=ON")
+        state.device_cipher = access.cipher
         self.server = SimpleNamespace(state=state, access=access, hosts={"user.test": "user", "admin.test": "admin"})
         self.admin = self.login("admin")
 
@@ -311,6 +312,70 @@ class ServerTest(unittest.TestCase):
             feed.return_value.tick.assert_called_once()
             feed.return_value.view.assert_called_once_with("FI", native_only=True)
         self.assertEqual(save([{**market_widget, "widget": "room-temperature", "asset": "unknown"}]), 403)
+
+    def test_admin_device_token_reveal_and_rotation(self):
+        asset = self.setup_assets()["sensor"]
+        body = {"asset": asset}
+        first = self.mutate("issue", **body)
+        data = self.admin_data()
+        device = next(item for item in data["devices"] if item["asset_id"] == asset)
+        self.assertTrue(device["revealable"])
+        self.assertNotIn(first["token"], json.dumps(data))
+        self.assertEqual(self.request("admin", "/api/admin/reveal-device", body)[0], 401)
+        self.assertEqual(self.request("admin", "/api/admin/reveal-device", body, cookie=self.admin,
+                                      origin="https://user.test")[0], 403)
+        self.assertEqual(self.mutate("reveal-device", **body), first)
+
+        state = self.server.state
+        stored = state.one("SELECT encrypted_token FROM device_credentials WHERE device_id=?", device["id"])
+        self.assertNotIn(first["token"], stored["encrypted_token"])
+        with state.db:
+            state.db.execute("DELETE FROM device_credentials WHERE device_id=?", (device["id"],))
+        self.assertEqual(self.request("admin", "/api/admin/reveal-device", body, cookie=self.admin)[0], 409)
+        self.assertEqual(self.exchange(first["token"], {"probe": True})[0], 200)
+
+        second = self.mutate("issue", **body)
+        self.assertNotEqual(first["token"], second["token"])
+        self.assertEqual(self.exchange(first["token"], {"probe": True})[0], 401)
+        self.assertEqual(self.mutate("reveal-device", **body), second)
+        self.mutate("revoke-device", **body)
+        self.assertEqual(self.request("admin", "/api/admin/reveal-device", body, cookie=self.admin)[0], 404)
+        self.assertIsNone(state.one("SELECT * FROM device_credentials WHERE device_id=?", device["id"]))
+
+    def test_simulator_accepts_legacy_offset_with_current_adapter(self):
+        ids = self.setup_assets()
+        user = self.create_user("sim-operator")
+        asset = ids["district"]
+        self.mutate("grant", user=user, scope="asset", target=asset, role="control")
+        cookie = self.login("user", "sim-operator")
+        token = self.mutate("issue", asset=asset)["token"]
+        envelope = {"service": "rvd125-gateway-v3", "protocol_version": 3, "boot_id": 1}
+        report = dict.fromkeys(protocol.REPORT_FIELDS)
+        report.update(nominal_c=21, revision=0, offset=0, writable=True, reduced=False)
+        self.assertEqual(self.exchange(token, {**envelope, **report, "sequence": 1,
+                                               "change_mask": protocol.REPORT_ALL})[0], 200)
+        code, result, _ = self.request("user", "/api/command",
+                                      {"asset": asset, "key": "offset", "value": 2}, cookie=cookie)
+        self.assertEqual(code, 202, result)
+        _, poll = self.exchange(token, {**envelope, "sequence": 2, "change_mask": 0})
+        self.assertEqual(poll["command"], {"id": result["id"], "revision": 0, "offset": 2})
+        report.update(revision=1, offset=2, ack=result["id"], result="gateway accepted")
+        self.assertEqual(self.exchange(token, {**envelope, **report, "sequence": 3,
+                                               "change_mask": protocol.REPORT_ALL})[0], 200)
+        status = self.request("user", "/api/data", cookie=cookie)[1]["assets"][0]["status"]
+        self.assertEqual(status["set_c"], 22)
+        self.assertEqual(status["command"]["result"], "gateway accepted")
+        code, target, _ = self.request("user", "/api/command", {"asset": asset, "key": "temperature",
+            "value": {"target_c": 21, "nominal_c": 21, "revision": 1}}, cookie=cookie)
+        self.assertEqual(code, 202, target)
+        _, poll = self.exchange(token, {**envelope, "sequence": 4, "change_mask": 0})
+        self.assertEqual(poll["command"], {"id": target["id"], "revision": 1, "offset": 0})
+        report.update(revision=2, offset=0, ack=target["id"])
+        self.assertEqual(self.exchange(token, {**envelope, **report, "sequence": 5,
+                                               "change_mask": protocol.REPORT_ALL})[0], 200)
+        status = self.request("user", "/api/data", cookie=cookie)[1]["assets"][0]["status"]
+        self.assertEqual(status["set_c"], 21)
+        self.assertEqual(status["command"]["result"], "gateway accepted")
 
     def test_district_targets_and_ble_names(self):
         ids = self.setup_assets()

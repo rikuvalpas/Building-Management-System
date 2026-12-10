@@ -39,8 +39,11 @@ class Adapter:
                 "ble_sensors": self.relay.recent_ble(now)}
 
     def command(self, key, value, now):
+        if key == "offset":
+            # Older equipment pages send a relative adjustment in half-degree steps.
+            return self.relay.enqueue({"offset": value, "revision": self.relay.telemetry.get("revision")}, now)
         if key != "temperature" or not isinstance(value, dict) or set(value) != {"target_c", "nominal_c", "revision"}:
-            raise ValueError("Choose a room target from the available temperatures.")
+            return 400, {"error": "Refresh the equipment page, then select the room target again."}
         return self.relay.enqueue(value, now)
 
     def configure(self, settings, now):
