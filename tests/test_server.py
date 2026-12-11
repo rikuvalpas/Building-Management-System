@@ -13,7 +13,10 @@ from http.client import HTTPResponse
 from http.cookies import SimpleCookie
 
 from altcha import Challenge, Payload, solve_challenge
+from cryptography import x509
 from cryptography.fernet import Fernet
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
 from bms.auth.access import Access, password_hash
 from types import SimpleNamespace
 
@@ -313,6 +316,31 @@ class ServerTest(unittest.TestCase):
             feed.return_value.view.assert_called_once_with("FI", native_only=True)
         self.assertEqual(save([{**market_widget, "widget": "room-temperature", "asset": "unknown"}]), 403)
 
+    def test_widget_colors_and_separators(self):
+        self.create_user("resident")
+        cookie = self.login("user", "resident")
+        room = {"id": "room", "widget": "room-temperature", "background_color": "#FFE1A0",
+                "text_color": "#18355f", "position": {"x": 0, "y": 0, "w": 4, "h": 2}}
+        horizontal = {"id": "horizontal", "widget": "horizontal-separator", "text_color": "#234567",
+                      "position": {"x": 0, "y": 2, "w": 4, "h": 1}}
+        vertical = {"id": "vertical", "widget": "vertical-separator", "position": {"x": 4, "y": 0, "w": 2, "h": 3}}
+
+        def save(*items):
+            return self.request("user", "/api/dashboard", {"layout": items}, cookie=cookie)[0]
+
+        self.assertEqual(save(room, horizontal, vertical), 200)
+        dashboard = self.request("user", "/api/data", cookie=cookie)[1]
+        self.assertEqual(dashboard["layout"], [{**room, "background_color": "#ffe1a0"}, horizontal, vertical])
+        self.assertEqual({widget["id"] for widget in dashboard["widgets"] if widget.get("source") == "separator"},
+                         {"horizontal-separator", "vertical-separator"})
+        self.assertEqual(save({**room, "text_color": "url(example)"}), 400)
+        self.assertEqual(save({**horizontal, "asset": "example"}), 400)
+        self.assertEqual(save({**vertical, "market": "FI"}), 400)
+        self.assertEqual(save({**room, "background_color": "", "text_color": ""}), 200)
+        restored = self.request("user", "/api/data", cookie=cookie)[1]["layout"][0]
+        self.assertNotIn("background_color", restored)
+        self.assertNotIn("text_color", restored)
+
     def test_admin_device_token_reveal_and_rotation(self):
         asset = self.setup_assets()["sensor"]
         body = {"asset": asset}
@@ -376,6 +404,202 @@ class ServerTest(unittest.TestCase):
         status = self.request("user", "/api/data", cookie=cookie)[1]["assets"][0]["status"]
         self.assertEqual(status["set_c"], 21)
         self.assertEqual(status["command"]["result"], "gateway accepted")
+
+    def test_admin_portal_authenticator_setup_rotation_and_disable(self):
+        state = self.server.state
+        path = "/api/admin/mfa/"
+        user = self.create_user("resident-mfa")
+        user_cookie = self.login("user", "resident-mfa")
+        self.assertEqual(self.request("user", path + "status", {}, cookie=user_cookie)[0], 404)
+        self.assertEqual(self.request("admin", path + "status", {}, cookie=self.admin,
+                                      origin="https://user.test")[0], 403)
+        self.assertEqual(self.request("admin", path + "status", {})[0], 401)
+
+        def call(action, **body):
+            return self.request("admin", path + action, body, cookie=self.admin)[:2]
+
+        def code(seed, now):
+            mac = hmac.digest(base64.b32decode(seed), (int(now) // 30).to_bytes(8, "big"), "sha1")
+            start = mac[-1] & 15
+            return f"{(int.from_bytes(mac[start:start+4], 'big') & 0x7fffffff) % 1000000:06d}"
+
+        password = "test password 123"
+        now = int(time.time())
+        self.assertEqual(call("status"), (200, {"configured": False}))
+        self.assertEqual(call("start", password="wrong")[0], 403)
+        status, pending = call("start", password=password)
+        self.assertEqual(status, 200, pending)
+        initial = pending["seed"]
+        replacement_session = self.login("admin")
+        self.assertEqual(self.request("admin", path + "finish", {"code": code(initial, now)},
+                                      cookie=replacement_session)[0], 409)
+        self.assertEqual(call("finish", code=code(initial, now)), (200, {"configured": True}))
+        self.assertEqual(call("status"), (200, {"configured": True}))
+        self.assertEqual(call("start", password=password, current_code=code(initial, now))[0], 403)
+        with patch("time.time", return_value=now + 60):
+            status, pending = call("start", password=password, current_code=code(initial, now + 60))
+            self.assertEqual(status, 200, pending)
+            self.assertEqual(call("finish", code=code(pending["seed"], now + 60)), (200, {"configured": True}))
+        with patch("time.time", return_value=now + 120):
+            self.assertEqual(call("disable", password=password)[0], 400)
+            new_code = code(pending["seed"], now + 120)
+            self.assertEqual(self.request("admin", "/api/local-certificates/unlock", {"code": new_code},
+                                          cookie=self.admin)[0], 200)
+        with patch("time.time", return_value=now + 180):
+            # Explicitly disabling a browser authenticator must not resurrect CLI enrollment.
+            state.pki_admin_totp = initial
+            self.assertEqual(call("disable", password=password, current_code=code(pending["seed"], now + 180)),
+                             (200, {"configured": False}))
+            self.assertEqual(call("status"), (200, {"configured": False}))
+            self.assertEqual(self.request("admin", "/api/local-certificates/inventory", {}, cookie=self.admin)[0], 403)
+            self.assertEqual(self.request("admin", "/api/local-certificates/unlock", {"code": code(initial, now + 180)},
+                                          cookie=self.admin)[0], 403)
+
+    def test_guided_gateway_setup_reuses_site_ca_and_device_token(self):
+        ids = self.setup_assets()
+        state = self.server.state
+        state.local_pki.cipher = state.device_cipher
+        session = self.admin.split("=", 1)[1]
+        with state.db:
+            state.db.execute("INSERT INTO lan_mfa VALUES(?,?,?)", (server.digest(session), "admin", int(time.time()) + 600))
+        path = "/api/local-certificates/prepare"
+
+        def prepare(asset, hostname):
+            return self.request("admin", path, {"site": ids["location"], "asset": asset, "hostname": hostname},
+                                cookie=self.admin)[:2]
+
+        status, first = prepare(ids["district"], "first.heating.test")
+        self.assertEqual(status, 200, first)
+        self.assertEqual(first["exchange_url"], "https://user.test/device/exchange")
+        self.assertRegex(first["token"], r"^[0-9a-f]{64}$")
+        self.assertEqual(prepare(ids["district"], "first.heating.test"), (200, first))
+        self.assertEqual(prepare(ids["district"], "changed.heating.test")[0], 409)
+        self.mutate("asset", name="second gateway", kind="district", entity=ids["building"])
+        second_id = next(asset["id"] for asset in self.admin_data()["assets"] if asset["name"] == "second gateway")
+        self.assertEqual(prepare(second_id, "first.heating.test")[0], 409)
+        self.assertIsNone(state.one("SELECT id FROM devices WHERE asset_id=?", second_id))
+        code, second = prepare(second_id, "second.heating.test")
+        self.assertEqual(code, 200, second)
+        self.assertNotEqual(first["token"], second["token"])
+        self.assertEqual(state.one("SELECT count(*) AS count FROM lan_ca")["count"], 1)
+        assignments = state.rows("SELECT ca,approved FROM lan_assignment")
+        self.assertEqual(len({item["ca"] for item in assignments}), 1)
+        self.assertTrue(all(item["approved"] for item in assignments))
+
+    def test_certificate_operator_is_limited_to_assigned_location(self):
+        ids = self.setup_assets()
+        self.mutate("entity", kind="location", parent=ids["organization"], name="Other location")
+        other = next(entity["id"] for entity in self.admin_data()["entities"] if entity["name"] == "Other location")
+        user = self.create_user("site-operator")
+        cookie = self.login("user", "site-operator")
+        state = self.server.state
+        session = cookie.split("=", 1)[1]
+        site = ids["location"]
+        path = "/api/local-certificates/"
+        with state.db:
+            state.db.execute("INSERT INTO lan_operator VALUES(?,?)", (user, site))
+            state.db.execute("INSERT INTO lan_mfa VALUES(?,?,?)", (server.digest(session), user, int(time.time()) + 600))
+        code, inventory, _ = self.request("user", path + "inventory", {}, cookie=cookie)
+        self.assertEqual(code, 200)
+        self.assertEqual([location["id"] for location in inventory["sites"]], [site])
+        self.assertEqual([asset["id"] for asset in inventory["assets"]], [ids["district"]])
+        self.assertEqual(self.request("user", path + "create-ca", {"site": site, "name": "Denied"}, cookie=cookie)[0], 403)
+        self.assertEqual(self.request("user", path + "approve", {"site": other, "asset": ids["district"], "enabled": True},
+                                      cookie=cookie)[0], 403)
+        with state.db:
+            state.db.execute("DELETE FROM lan_operator WHERE account=?", (user,))
+        self.assertEqual(self.request("user", path + "inventory", {}, cookie=cookie)[0], 403)
+
+    def test_local_certificate_enrollment_and_usb_rollover(self):
+        ids = self.setup_assets()
+        asset, site = ids["district"], ids["location"]
+        token = self.mutate("issue", asset=asset)["token"]
+        unrelated = self.mutate("issue", asset=ids["panasonic"])["token"]
+        state = self.server.state
+        state.local_pki.cipher = state.device_cipher
+        path = "/api/local-certificates/"
+        proof = {"probe": True, "service": "rvd125-gateway-v3", "protocol_version": 3}
+        self.assertEqual(self.exchange(token, {"probe": True})[0], 200)
+        self.assertNotIn("hostname", self.exchange(token, proof)[1]["local_pki"])
+        self.assertEqual(self.request("admin", path + "inventory", {}, cookie=self.admin)[0], 403)
+        seed = base64.b32encode(b"fixture-administrator").decode()
+        state.pki_admin_totp = seed
+        counter = (int(time.time()) // 30).to_bytes(8, "big")
+        mac = hmac.digest(base64.b32decode(seed), counter, "sha1")
+        n = mac[-1] & 15
+        code = f"{(int.from_bytes(mac[n:n+4], 'big') & 0x7fffffff) % 1000000:06d}"
+        self.assertEqual(self.request("admin", path + "unlock", {"code": code}, cookie=self.admin,
+                                      origin="https://user.test")[0], 403)
+        self.assertEqual(self.request("admin", path + "unlock", {"code": code}, cookie=self.admin)[0], 200)
+        self.assertEqual(self.request("admin", path + "unlock", {"code": code}, cookie=self.admin)[0], 403)
+
+        def admin(action, **values):
+            return self.request("admin", path + action, {"site": site, **values}, cookie=self.admin)[:2]
+
+        def inventory():
+            status, data = admin("inventory")
+            self.assertEqual(status, 200, data)
+            return data
+
+        def csr(hostname):
+            key = ec.generate_private_key(ec.SECP256R1())
+            request = x509.CertificateSigningRequestBuilder().subject_name(x509.Name([])).add_extension(
+                x509.SubjectAlternativeName([x509.DNSName(hostname)]), critical=False).sign(key, hashes.SHA256())
+            return request.public_bytes(serialization.Encoding.PEM).decode()
+
+        def exchange(body, credential=token):
+            return self.request("user", "/device/local-pki", body, token=credential)[:2]
+
+        hostname = "heating.site.example"
+        self.assertEqual(admin("create-ca", name="Test site CA")[0], 200)
+        ca = inventory()["authorities"][0]["id"]
+        self.assertEqual(admin("assign", asset=asset, ca=ca, hostname=hostname)[0], 200)
+        self.assertEqual(self.exchange(token, proof)[1]["local_pki"]["hostname"], hostname)
+        request = {"profile": "rvd125-local-pki-v1", "operation": "enroll", "request_id": "1" * 32,
+                   "csr_pem": csr(hostname)}
+        self.assertEqual(exchange(request, unrelated)[0], 403)
+        self.assertEqual(exchange(request, "f" * 64)[0], 401)
+        self.assertEqual(exchange({**request, "csr_pem": "x" * 8200})[0], 413)
+        self.assertEqual(exchange({**request, "asset": asset})[0], 400)
+        self.assertEqual(exchange({**request, "csr_pem": csr("wrong.site.example")})[0], 400)
+        self.assertEqual(exchange(request)[0], 202)
+        self.assertEqual(exchange({**request, "csr_pem": csr(hostname)})[0], 409)
+        self.assertEqual(admin("approve", asset=asset, enabled=True)[0], 200)
+        status, bundle = exchange(request)
+        self.assertEqual(status, 200, bundle)
+        leaf = x509.load_pem_x509_certificate(bundle["leaf_pem"].encode())
+        authority = x509.load_pem_x509_certificate(bundle["ca_pem"].encode())
+        leaf.verify_directly_issued_by(authority)
+        self.assertEqual(leaf.fingerprint(hashes.SHA256()).hex(), bundle["leaf_sha256"])
+        self.assertEqual(exchange(request), (200, bundle))
+        ack = {"profile": request["profile"], "operation": "ack", "request_id": request["request_id"],
+               "state": "installed", "leaf_sha256": bundle["leaf_sha256"]}
+        self.assertEqual(exchange(ack), (200, {"accepted": True}))
+        self.assertEqual(exchange(ack), (200, {"accepted": True}))
+        self.assertFalse(state.asset_status(state.find("assets", asset))["online"])
+        automatic = {**request, "request_id": "3" * 32, "csr_pem": csr(hostname)}
+        status, renewed = exchange(automatic)
+        self.assertEqual(status, 200, renewed)
+        self.assertEqual(renewed["ca_sha256"], bundle["ca_sha256"])
+        self.assertNotEqual(renewed["leaf_sha256"], bundle["leaf_sha256"])
+        self.assertNotIn("encrypted_key", json.dumps(inventory()))
+        self.assertEqual(admin("create-ca", name="Replacement site CA")[0], 200)
+        replacement = inventory()["authorities"][1]["id"]
+        self.assertEqual(admin("switch", asset=asset, ca=replacement, panels_ready=True)[0], 200)
+        self.assertEqual(admin("approve", asset=asset, enabled=True)[0], 200)
+        renewal = {**request, "request_id": "2" * 32, "csr_pem": csr(hostname)}
+        self.assertEqual(exchange(renewal)[0], 202)
+        status, staged = admin("offline", asset=asset, request_id=renewal["request_id"], csr_pem=renewal["csr_pem"])
+        self.assertEqual(status, 200, staged)
+        self.assertNotEqual(bundle["ca_sha256"], staged["ca_sha256"])
+        self.assertEqual(admin("confirm-usb", asset=asset, request_id=renewal["request_id"],
+                               fingerprint=staged["leaf_sha256"])[0], 200)
+        self.assertEqual(exchange(renewal), (200, staged))
+        self.assertEqual(exchange(ack)[0], 409)
+        self.assertEqual(admin("ca-state", ca=ca, state="retired")[0], 200)
+        self.assertEqual(admin("ca-state", ca=replacement, state="active")[0], 200)
+        self.mutate("revoke-device", asset=asset)
+        self.assertEqual(exchange(renewal)[0], 401)
 
     def test_district_targets_and_ble_names(self):
         ids = self.setup_assets()

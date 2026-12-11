@@ -157,3 +157,15 @@ td,th{padding:10px;border-bottom:1px solid var(--line);white-space:nowrap}
   .move-handle{cursor:pointer}
   .widget-content{overflow:visible}
 }
+.dashboard-widget{background:var(--widget-background,#fff);color:var(--widget-text,inherit)}
+.dashboard-widget .muted,.dashboard-widget .price-chart{color:var(--widget-text,#4c6079)}
+.widget-color{display:grid;gap:5px}
+.widget-color input[type=color]{max-width:5rem;padding:3px}
+.separator-widget{background:var(--widget-background,transparent);border-color:transparent}
+.separator-widget.editing-widget{border-color:var(--line)}
+.separator-line{flex:1;min-height:10px;display:grid;place-items:center}
+.separator-line::after{content:"";background:var(--widget-text,#8e9daf);border-radius:2px;width:100%;height:2px}
+.separator-vertical .separator-line::after{width:2px;height:100%}
+@media(max-width:760px){
+  .separator-vertical .separator-line{min-height:56px}
+}

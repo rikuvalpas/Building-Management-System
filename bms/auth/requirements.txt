@@ -1,2 +1,3 @@
 fido2==2.0.0
 altcha==2.3.0
+cryptography>=43,<48

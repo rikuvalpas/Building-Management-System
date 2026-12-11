@@ -7,8 +7,8 @@ One Python service and SQLite database serve two HTTPS hostnames. Users sign in 
 Build the four architecture-independent packages with `python3 packaging/build.py`, or use the packages in `dist/`.
 
 ```sh
-sudo apt install ./dist/bms-server_0.5.2_all.deb ./dist/bms-district_0.5.2_all.deb \
-  ./dist/bms-panasonic_0.5.2_all.deb ./dist/bms-widget-energy_0.5.2_all.deb
+sudo apt install ./dist/bms-server_0.6.2_all.deb ./dist/bms-district_0.6.2_all.deb \
+  ./dist/bms-panasonic_0.6.2_all.deb ./dist/bms-widget-energy_0.6.2_all.deb
 sudo install -d -m 0755 /etc/bms
 sudo install -m 0644 /usr/share/bms/examples/server.env /etc/bms/server.env
 sudoedit /etc/bms/server.env
@@ -100,9 +100,15 @@ Open **Scheduling**, then choose an assigned Panasonic heat pump. Select **Weekl
 
 Open **Alerts** to configure temperature rules for each Panasonic heat pump. Default low and high limits are 10/23 °C for heating, 18/28 °C for cooling, and 5/30 °C for other modes, including dry, fan, off and offline. Select the inlet, configured controller LAN sensors, or room temperature sensor assets you can access. The rule needs an available reading outside the threshold for one minute. BMS displays active alerts and sends email to verified addresses when SMTP is configured. Alert preferences are saved separately for each user and heat pump.
 
+## District heating LAN certificates
+
+BMS 0.6.2 manages gateway LAN certificates separately from the public web server certificate. Follow the [Local Certificates guide](docs/LOCAL_CERTIFICATES.md) to set up certificate administration, enroll gateways, and commission Indoor GUI units.
+
 ## Install dashboard widgets
 
-In **Dashboard → Widgets**, choose a widget type, enter a name, and select **Create widget**. Use **Configure** on that card to change its name or choose its data source. You can add multiple cards of the same type with different settings.
+In **Dashboard → Widgets**, choose a widget type, optionally enter a name, and select **Create widget**. Use **Configure** on that card to change its name or choose its data source. You can add multiple cards of the same type with different settings.
+
+Use **Configure → Appearance** to set or reset each widget’s background and text colors. Add a **Horizontal separator** or **Vertical separator** to divide the dashboard into groups. Separators can be moved and resized like other widgets. Set their line and background colors in **Appearance**.
 
 - **Electricity market price** uses the selected market and shows its current price in euro cents per kWh. Finnish data includes VAT. Choose **Price display** to show a bar chart, a table, or both, then switch between **Today** and **Tomorrow** in the widget. The current interval is highlighted in amber, and **Show current price as a number** controls the separate numeric reading. Times use the selected market’s time zone. The separate **Meter-reported electricity price** widget uses a sensor or meter asset that sends `price_per_kwh` to BMS.
 - Asset widgets list compatible equipment and sensors available to the signed-in user.

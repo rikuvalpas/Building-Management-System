@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Building management service behind an HTTPS reverse proxy."""
 import argparse
+import base64
 from contextlib import closing
 from concurrent.futures import ThreadPoolExecutor
 import getpass
+from datetime import datetime, timezone
 import hashlib
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -22,9 +24,13 @@ from urllib.parse import urlsplit
 if __package__:
     from .auth.market_prices import MARKETS, MarketPrices
     from .temperature_alerts import TemperatureAlerts
+    from .local_pki import LocalPki, PkiError, PATH as LOCAL_PKI_PATH, MAX_BODY as LOCAL_PKI_MAX, SCHEMA as PKI_SCHEMA
+    from .pki_portal import CertificatePortal
 else:
     from auth.market_prices import MARKETS, MarketPrices
     from temperature_alerts import TemperatureAlerts
+    from local_pki import LocalPki, PkiError, PATH as LOCAL_PKI_PATH, MAX_BODY as LOCAL_PKI_MAX, SCHEMA as PKI_SCHEMA
+    from pki_portal import CertificatePortal
 
 ROOT = Path(__file__).resolve().parent
 COOKIES = {name: "__Host-bms-" + name for name in ("user", "admin", "pending")}
@@ -94,8 +100,10 @@ class State:
                 raise ValueError("Legacy BMS accounts exist. Back up the database and migrate them before upgrading.")
             self.db.executescript("BEGIN IMMEDIATE; DROP TABLE dashboards; DROP TABLE grants; "
                                   "DROP TABLE sessions; DROP TABLE users; COMMIT;")
-        self.db.executescript(SCHEMA)
+        self.db.executescript(SCHEMA + PKI_SCHEMA)
         self.device_cipher = None
+        self.local_pki = LocalPki(self.db, None)
+        self.pki_admin_totp = None
         self.modules = {}
         self.adapters = {}
         self.widgets = {}
@@ -114,7 +122,7 @@ class State:
         for path in [ROOT / "widgets/core.json", *sorted(widget_path.glob("*.json"))]:
             for widget in json.loads(path.read_text()):
                 if (set(widget) - {"source"} != {"id", "label", "metric", "unit", "decimals"}
-                        or widget.get("source", "asset") not in ("asset", "market")
+                        or widget.get("source", "asset") not in ("asset", "market", "separator")
                         or any(not isinstance(widget[key], str) for key in ("id", "label", "metric", "unit"))
                         or type(widget["decimals"]) is not int or not 0 <= widget["decimals"] <= 6
                         or widget["id"] in self.widgets):
@@ -169,11 +177,22 @@ class State:
             return {**json.loads(sample["data"]), "online": True, "observed": sample["observed"]}
         return {"online": False}
 
-    def device_exchange(self, token, body):
+    def asset_site(self, asset):
+        entity = self.find("entities", asset["entity_id"])
+        while entity:
+            if entity["kind"] == "location":
+                return entity["id"]
+            entity = self.find("entities", entity["parent_id"])
+        return None
+
+    def authenticated_device(self, token):
         match = re.fullmatch(r"Bearer ([0-9a-f]{64})", token)
         device = self.one("SELECT * FROM devices WHERE token=?", digest(match[1])) if match else None
         require(device, "Invalid or revoked device token", 401)
-        asset = self.find("assets", device["asset_id"])
+        return device, self.find("assets", device["asset_id"])
+
+    def device_exchange(self, token, body):
+        device, asset = self.authenticated_device(token)
         if asset["kind"] == "sensor":
             if body == {"probe": True} and body["probe"] is True:
                 return 200, {"paired": True, "device_id": device["id"], "asset_id": asset["id"]}
@@ -185,7 +204,12 @@ class State:
         adapter = self.adapter(asset)
         require(adapter, "Equipment module unavailable", 503)
         if asset["kind"] != "panasonic":
-            return adapter.exchange(body, time.monotonic(), device["id"], asset["id"])
+            code, result = adapter.exchange(body, time.monotonic(), device["id"], asset["id"])
+            if asset["kind"] == "district" and code == 200 and body == {
+                "probe": True, "service": "rvd125-gateway-v3", "protocol_version": 3
+            }:
+                result["local_pki"] = self.local_pki.capability(device["id"], asset["id"], self.asset_site(asset))
+            return code, result
         before = adapter.relay.saved_schedule
         status, result = adapter.exchange(body, time.monotonic(), device["id"], asset["id"])
         after = adapter.relay.saved_schedule
@@ -329,6 +353,11 @@ class State:
                 return {"token": token, "device": device_id}
         else:
             raise RequestError(404, "Unknown administrative action")
+        if action in ("move", "update-entity"):
+            assignments = self.rows("SELECT asset,site FROM lan_assignment")
+            require(all(self.asset_site(self.find("assets", assignment["asset"])) == assignment["site"]
+                        for assignment in assignments),
+                    "Move would change a gateway's certificate location. Migrate its certificate assignment first.", 409)
         return {"saved": True}
 
     def user_data(self, user):
@@ -392,12 +421,22 @@ class State:
         boxes = []
         for index, item in enumerate(layout):
             require(isinstance(item, dict) and {"id", "widget"} <= item.keys() and
-                    item.keys() <= {"id", "widget", "name", "asset", "market", "position", "display", "show_current"} and
+                    item.keys() <= {"id", "widget", "name", "asset", "market", "position", "display", "show_current",
+                                    "background_color", "text_color"} and
                     all(isinstance(item[key], str) and 0 < len(item[key]) <= 120 for key in ("id", "widget")),
                     "Invalid widget")
             item = dict(item)
             if "name" in item:
                 item["name"] = label(item["name"])
+            for key in ("background_color", "text_color"):
+                if key in item:
+                    color = item[key]
+                    require(isinstance(color, str) and (color == "" or re.fullmatch(r"#[0-9a-fA-F]{6}", color)),
+                            "Use a six-digit hexadecimal widget color")
+                    if color:
+                        item[key] = color.lower()
+                    else:
+                        item.pop(key)
             asset_id, market = item.get("asset", ""), item.get("market", "")
             require(all(isinstance(value, str) and len(value) <= 120 for value in (asset_id, market)),
                     "Invalid widget source")
@@ -412,7 +451,9 @@ class State:
             if "display" in item:
                 require(source == "market" and item["display"] in ("spot", "chart", "table", "both"),
                         "Select a supported price display")
-            if source == "market":
+            if source == "separator":
+                require(not asset_id and not market, "Separators do not use a data source")
+            elif source == "market":
                 require(not asset_id and (not market or market in MARKETS and market != "none"), "Select a supported market")
             else:
                 require(not market, "This widget uses an asset")
@@ -486,6 +527,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", mime)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        if code == 429:
+            self.send_header("Retry-After", "60")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("Content-Security-Policy", "default-src 'self'; worker-src 'self' blob:; "
@@ -496,14 +539,16 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def body(self):
+    def body(self, maximum=32768):
         lengths = self.headers.get_all("Content-Length", [])
         require(not self.headers.get("Transfer-Encoding") and len(lengths) == 1 and lengths[0].isdigit(),
                 "Invalid request framing")
         length = int(lengths[0])
-        require(0 < length <= 32768, "Invalid request size", 413)
+        require(0 < length <= maximum, "Invalid request size", 413)
         require(self.headers.get_content_type() == "application/json", "Use JSON", 415)
-        body = json.loads(self.rfile.read(length), parse_constant=lambda _: require(False, "Invalid JSON number"))
+        payload = self.rfile.read(length)
+        require(len(payload) == length, "Incomplete request body")
+        body = json.loads(payload, parse_constant=lambda _: require(False, "Invalid JSON number"))
         require(isinstance(body, dict), "Expected a JSON object")
         return body
 
@@ -522,6 +567,24 @@ class Handler(BaseHTTPRequestHandler):
         path = urlsplit(self.path).path
         if method == "POST" and path == "/device/exchange" and portal == "user":
             return (*state.device_exchange(self.headers.get("Authorization", ""), self.body()), None)
+        if method == "POST" and self.path == LOCAL_PKI_PATH and portal == "user":
+            try:
+                device, asset = state.authenticated_device(self.headers.get("Authorization", ""))
+                if asset["kind"] != "district":
+                    raise PkiError(403, "gateway_forbidden", "Certificate enrollment is limited to district gateways.")
+                body = self.body(LOCAL_PKI_MAX)
+                code, result = state.local_pki.exchange(device["id"], asset["id"], state.asset_site(asset), body,
+                                                        datetime.now(timezone.utc))
+                if len(json.dumps(result).encode()) > 16384:
+                    raise PkiError(503, "issuer_unavailable", "Certificate response exceeds the profile limit.")
+                return code, result, None
+            except PkiError as exc:
+                return exc.status, {"error": str(exc), "code": exc.code}, None
+            except RequestError as exc:
+                code = {401: "token_invalid", 413: "body_size"}.get(exc.status, "request_invalid")
+                return exc.status, {"error": str(exc), "code": code}, None
+            except (ValueError, RecursionError, TimeoutError):
+                return 400, {"error": "Invalid certificate request.", "code": "request_invalid"}, None
         if method == "GET" and path == "/api/portal":
             return 200, {"portal": portal}, None
         access = self.server.access
@@ -554,6 +617,14 @@ class Handler(BaseHTTPRequestHandler):
         require(owner, "Sign in to continue", 401)
         user = ({"id": "admin", "username": "Administrator", "admin": True} if portal == "admin" else
                 {"id": owner, "username": access.account(owner, by_id=True)["username"], "admin": False})
+        certificates = CertificatePortal(state, access)
+        if method == "POST" and portal == "admin" and path.startswith("/api/admin/mfa/"):
+            action = path.removeprefix("/api/admin/mfa/")
+            return 200, certificates.admin_enrollment(digest(self.cookie(portal)), action, body), None
+        if method == "POST" and path.startswith("/api/local-certificates/"):
+            action = path.removeprefix("/api/local-certificates/")
+            action_body = {**body, "id": identifier()}
+            return (*certificates.handle(user, digest(self.cookie(portal)), action, action_body), None)
         if portal == "user":
             feature = re.fullmatch(r"/api/(schedule|temperature-alerts)/([0-9a-f]{32})", path)
             if feature:
@@ -562,7 +633,7 @@ class Handler(BaseHTTPRequestHandler):
                 return code, result, None
         if method == "GET":
             if path == "/api/account":
-                return 200, user, None
+                return 200, {**user, "certificate_access": bool(user["admin"] or certificates.sites(user))}, None
             if path == "/api/data":
                 data = state.admin_data() if portal == "admin" else state.user_data(user)
                 return 200, data, None
@@ -581,6 +652,7 @@ class Handler(BaseHTTPRequestHandler):
     def dispatch(self, method):
         files = {"/": ("index.html", "text/html; charset=utf-8"),
                  "/system-settings": ("index.html", "text/html; charset=utf-8"),
+                 "/local-certificates.js": ("local-certificates.js", "text/javascript; charset=utf-8"),
                  "/app.js": ("app.js", "text/javascript; charset=utf-8"),
                  "/panasonic-ui.js": ("panasonic-ui.js", "text/javascript; charset=utf-8"),
                  "/style.css": ("style.css", "text/css; charset=utf-8"),
@@ -588,6 +660,8 @@ class Handler(BaseHTTPRequestHandler):
                  "/vendor/altcha.min.js": ("vendor/altcha.min.js", "text/javascript; charset=utf-8")}
         path = urlsplit(self.path).path
         portal = self.server.hosts.get(self.headers.get("Host", "").lower())
+        if method == "GET" and path == "/provision_gateway.py" and portal:
+            return self.reply(200, (ROOT / "provision_gateway.py").read_bytes(), "application/octet-stream")
         if method == "GET" and portal and (path in {"/login", "/account", "/smtp", "/sign-in-access", "/users"}):
             if path != "/login" and (path == "/account") != (portal == "user"):
                 return self.reply(404, {"error": "Unknown page"})
@@ -601,6 +675,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             with self.server.state.db:
                 code, data, cookie = self.handle_request(method)
+        except PkiError as exc:
+            code, data, cookie = exc.status, {"error": str(exc), "code": exc.code}, None
         except RequestError as exc:
             code, data, cookie = exc.status, {"error": str(exc)}, None
         except sqlite3.IntegrityError:
@@ -627,7 +703,11 @@ def main():
     parser.add_argument("--database", type=Path, default=Path(os.environ.get("BMS_DATABASE", "/var/lib/bms/bms.sqlite3")))
     parser.add_argument("--modules", type=Path, default=Path(os.environ.get("BMS_MODULES", "/usr/share/bms/modules")))
     parser.add_argument("--widgets", type=Path, default=Path(os.environ.get("BMS_WIDGETS", "/usr/share/bms/widget-modules")))
-    parser.add_argument("--create-admin", action="store_true", help="Initialize or reset the administrator password")
+    operator = parser.add_mutually_exclusive_group()
+    operator.add_argument("--create-admin", action="store_true", help="Initialize or reset the administrator password")
+    operator.add_argument("--setup-certificate-mfa", action="store_true", help="Enroll the global certificate administrator's authenticator")
+    operator.add_argument("--import-site-ca", nargs=3, metavar=("LOCATION_ID", "CA_PEM", "KEY_PEM"),
+                          help="Import an existing site signing key through a local operator session")
     args = parser.parse_args()
     os.umask(0o077)
     state = State(args.database, args.modules, args.widgets)
@@ -654,12 +734,64 @@ def main():
         config = json.loads(config_file.read_text())
     except OSError:
         parser.error("Initialize the administrator password with --create-admin")
+    if args.setup_certificate_mfa:
+        from auth.access import totp_step
+        seed = base64.b32encode(secrets.token_bytes(20)).decode()
+        print("Add this key to a time-based authenticator in a private terminal:", seed)
+        if totp_step(seed, getpass.getpass("Enter the six-digit code: "), -1) is None:
+            parser.error("Authenticator code did not match. No changes saved.")
+        config["pki_admin_totp"] = seed
+        temporary = config_file.with_name("auth.json.new")
+        with temporary.open("x") as output:
+            json.dump(config, output)
+        temporary.replace(config_file)
+        with state.db:
+            state.db.execute("DELETE FROM lan_mfa WHERE actor='admin'")
+            state.db.execute("DELETE FROM lan_admin_authenticator")
+            state.db.execute("DELETE FROM lan_admin_enrollment")
+            state.db.execute("DELETE FROM lan_admin_totp")
+        print("Restart BMS to activate certificate administration.")
+        return
+    if args.import_site_ca:
+        from cryptography import x509
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import ec
+        site, certificate_path, key_path = args.import_site_ca
+        location = state.find("entities", site)
+        if not location or location["kind"] != "location":
+            parser.error("Select a BMS location ID")
+        try:
+            certificate = Path(certificate_path).read_bytes()
+            if len(certificate) > 2048 or certificate.count(b"-----BEGIN ") != 1:
+                raise ValueError("Provide a single public CA PEM of at most 2048 bytes")
+            ca = x509.load_pem_x509_certificate(certificate)
+            key = serialization.load_pem_private_key(Path(key_path).read_bytes(), password=None)
+            bounds = ca.extensions.get_extension_for_class(x509.BasicConstraints)
+            usage = ca.extensions.get_extension_for_class(x509.KeyUsage)
+            now = datetime.now(timezone.utc)
+            if (not isinstance(key, ec.EllipticCurvePrivateKey) or not isinstance(key.curve, ec.SECP256R1)
+                    or ca.public_key().public_numbers() != key.public_key().public_numbers()
+                    or not bounds.critical or not bounds.value.ca or bounds.value.path_length != 0
+                    or not usage.critical or not usage.value.key_cert_sign
+                    or not isinstance(ca.signature_hash_algorithm, hashes.SHA256)
+                    or not ca.not_valid_before_utc <= now < ca.not_valid_after_utc):
+                raise ValueError("CA or signing key does not match the site's issuer profile")
+            ca.verify_directly_issued_by(ca)
+            state.local_pki.cipher = Fernet(config["key"].encode())
+            with state.db:
+                state.local_pki.add_ca(identifier(), site, ca, key, now, "local-operator", "import_ca")
+        except Exception as exc:
+            parser.error("CA import failed: " + (str(exc) if type(exc) in (ValueError, PkiError) else type(exc).__name__))
+        print("Site CA imported. Remove the transfer files according to your key-store procedure.")
+        return
     hosts = [os.environ.get("BMS_USER_HOST", ""), os.environ.get("BMS_ADMIN_HOST", "")]
     if len(set(hosts)) != 2 or not all(re.fullmatch(r"[a-z0-9.-]+", host) for host in hosts):
         parser.error("Configure two distinct hostnames in BMS_USER_HOST and BMS_ADMIN_HOST")
     access = Access(args.database, config["admin_hash"], "https://" + hosts[0], "https://" + hosts[1], config["key"])
     access.conn.execute("PRAGMA foreign_keys=ON")
     state.device_cipher = access.cipher
+    state.local_pki.cipher = access.cipher
+    state.pki_admin_totp = config.get("pki_admin_totp")
     with state.market_executor, closing(access.conn), closing(state.db), PortalServer(("127.0.0.1", int(os.environ.get("BMS_PORT", "8795"))), Handler) as server:
         server.hosts = dict(zip(hosts, ("user", "admin")))
         server.state = state

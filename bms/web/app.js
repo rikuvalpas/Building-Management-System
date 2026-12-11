@@ -8,7 +8,7 @@ const sections = {
          "Scheduling": ["Heat pump schedules"], "Alerts": ["Temperature alerts"]},
   admin: {"System": ["Overview", "Command log"], "Properties": ["Entities", "Assign assets"],
           "Equipment": ["Assets", "Device tokens", "District heating"], "Accounts": ["Users", "Permissions"],
-          "System Settings": ["System Settings"]}
+          "System Settings": ["System Settings", "Multi-Factor Authentication"], "Local Certificates": ["Local Certificates"]}
 };
 const kinds = ["organization", "location", "building", "apartment", "room", "zone"];
 const parents = {location: ["organization"], building: ["location"], apartment: ["building"],
@@ -87,11 +87,12 @@ function signIn() {
 
 async function enter() {
   account = await api("account");
+  if (portal === "user" && account.certificate_access) sections.user["Local Certificates"] = ["Local Certificates"];
   const requestedSection = Object.keys(sections[portal]).find(name =>
     "#" + name.toLowerCase() === location.hash);
   section = portal === "admin" && location.pathname === "/system-settings"
     ? "System Settings" : requestedSection || Object.keys(sections[portal])[0];
-  tab = sections[portal][section][0];
+  tab = section === "System Settings" && location.hash === "#mfa" ? "Multi-Factor Authentication" : sections[portal][section][0];
   await reload();
 }
 
@@ -102,7 +103,7 @@ async function reload() {
 
 function navigate(next, nextTab) {
   if (next === "System Settings" && location.pathname !== "/system-settings") {
-    location.assign("/system-settings");
+    location.assign("/system-settings" + (nextTab === "Multi-Factor Authentication" ? "#mfa" : ""));
     return;
   }
   if (next !== "System Settings" && location.pathname === "/system-settings") {
@@ -135,7 +136,7 @@ function render() {
         }, "sign-out"))),
     h("div", {class: "workspace"}, h("header", {}, h("nav", {"aria-label": "Section navigation"}, tabs),
       button("Refresh", () => reload().catch(error => message(error.message)))),
-      h("main", {}, h("h1", {}, tab === "Overview" ? section : tab), portal === "admin" ? adminPage() : userPage()))));
+      h("main", {}, h("h1", {}, tab === "Overview" ? section : tab), section === "Local Certificates" ? localCertificatesPage() : portal === "admin" ? adminPage() : userPage()))));
 }
 
 function pathFor(id) {
@@ -300,10 +301,13 @@ function adminPage() {
           })) : "—"
       ]), "No devices registered."), tokenDisplay));
   }
+  if (tab === "Multi-Factor Authentication") return adminAuthenticatorPage();
   if (tab === "System Settings") {
     return h("div", {class: "grid"},
       panel("SMTP gateway", h("p", {class: "muted"}, "Configure outgoing mail for recovery and email verification."),
         h("a", {href: "/smtp"}, "Configure SMTP gateway")),
+      panel("Multi-Factor Authentication",
+        button("Manage authenticator", () => navigate("System Settings", "Multi-Factor Authentication"))),
       panel("Administrator sign-in access", h("p", {class: "muted"}, "Manage which IP addresses and networks can sign in."),
         h("a", {href: "/sign-in-access"}, "Manage sign-in access")));
   }
@@ -351,10 +355,12 @@ function fitsBox(box, ignoreId) {
     });
 }
 
-function nextPosition() {
-  for (let y = 0; y <= dashboardRows - 2; y++) {
-    for (let x = 0; x <= dashboardColumns - 4; x++) {
-      const box = {x, y, w: 4, h: 2};
+function nextPosition(widget) {
+  const w = widget === "vertical-separator" ? 2 : 4;
+  const h = widget === "horizontal-separator" ? 1 : 2;
+  for (let y = 0; y <= dashboardRows - h; y++) {
+    for (let x = 0; x <= dashboardColumns - w; x++) {
+      const box = {x, y, w, h};
       if (fitsBox(box)) return box;
     }
   }
@@ -381,6 +387,7 @@ function updateWidget(id, changes) {
 function configureWidget(item) {
   const definition = data.widgets.find(widget => widget.id === item.widget);
   const market = definition?.source === "market" || (!definition && Boolean(item.market));
+  const separator = definition?.source === "separator";
   const key = market ? "market" : "asset";
   const choices = market
     ? Object.entries(data.markets).sort((a, b) => a[1].localeCompare(b[1]))
@@ -405,22 +412,33 @@ function configureWidget(item) {
   const display = select("display", [["spot", "Current price"], ["chart", "Bar chart"],
     ["table", "Table"], ["both", "Bar chart and table"]]);
   display.value = item.display || "spot";
+  function colorSetting(key, text, fallback) {
+    const picker = input(key, "color", {value: item[key] || fallback, disabled: !item[key]});
+    const custom = input(key + "_custom", "checkbox", {required: false, checked: Boolean(item[key])});
+    custom.addEventListener("change", () => { picker.disabled = !custom.checked; });
+    return h("div", {class: "widget-color"},
+      h("label", {class: "check-label"}, custom, "Custom " + text.toLowerCase()), field(text, picker));
+  }
+  const appearance = h("fieldset", {class: "widget-geometry"}, h("legend", {}, "Appearance"),
+    colorSetting("background_color", "Background color", "#ffffff"),
+    colorSetting("text_color", separator ? "Line color" : "Text color", separator ? "#8e9daf" : "#172b48"));
   const config = form([
     field("Widget name", input("name", "text", {maxlength: 120, value: item.name || definition?.label || "Widget"})),
-    definition ? field(market ? "Electricity market" : "Asset", source) : null,
+    definition && !separator ? field(market ? "Electricity market" : "Asset", source) : null,
     definition?.id === "electricity-price" && !choices.length
       ? h("p", {class: "muted widget-help"}, "No available assets report electricity prices. For published spot prices, create an Electricity market price widget and select a market.") : null,
     definition && market ? field("Price display", display) : null,
     definition && market ? h("label", {class: "check-label"},
       input("show_current", "checkbox", {required: false, checked: item.show_current !== false}),
       "Show current price as a number") : null,
-    positions, h("p", {role: "alert", class: "widget-error"})
+    appearance, positions, h("p", {role: "alert", class: "widget-error"})
   ], "Save widget", async values => {
     const {column, row, width, height, name} = values;
     const box = {x: Number(column) - 1, y: Number(row) - 1, w: Number(width), h: Number(height)};
     if (!fitsBox(box, item.id)) throw new Error("Choose a position and size that fit without covering another widget.");
-    const changes = {name, position: box};
-    if (definition) changes[key] = values[key];
+    const changes = {name, position: box, background_color: values.background_color || "",
+      text_color: values.text_color || ""};
+    if (definition && !separator) changes[key] = values[key];
     if (definition && market) {
       changes.show_current = values.show_current === "on";
       changes.display = !changes.show_current && values.display === "spot" ? "both" : values.display;
@@ -577,6 +595,7 @@ function widgetCard(item, index) {
   const widget = data.widgets.find(entry => entry.id === item.widget);
   const asset = data.assets.find(entry => entry.id === item.asset);
   const market = widget?.source === "market";
+  const separator = widget?.source === "separator";
   const price = market ? data.prices[item.market] : null;
   const amount = market ? price?.amount : asset?.status[widget?.metric];
   const source = market ? data.markets[item.market] || "Choose a market"
@@ -589,13 +608,22 @@ function widgetCard(item, index) {
   const title = item.name || widget?.label || "Widget unavailable";
   const editing = tab === "Widgets";
   const card = h("section", {class: "panel dashboard-widget" + (editing ? " editing-widget" : ""), "data-widget": item.id});
-  const content = h("div", {class: "widget-content"},
+  if (item.background_color) card.style.setProperty("--widget-background", item.background_color);
+  if (item.text_color) card.style.setProperty("--widget-text", item.text_color);
+  const vertical = item.widget === "vertical-separator";
+  if (separator) card.classList.add("separator-widget", vertical ? "separator-vertical" : "separator-horizontal");
+  const content = separator
+    ? h("div", {class: "separator-line", role: "separator", "aria-orientation": vertical ? "vertical" : "horizontal"})
+    : h("div", {class: "widget-content"},
     h("p", {class: "muted widget-source"}, source),
     !market || item.show_current !== false
       ? h("div", {class: "reading"}, typeof amount === "number" ? amount.toFixed(widget.decimals) + " " + widget.unit : "—")
       : null,
     detail ? h("small", {class: "muted"}, detail) : null);
-  card.append(h("h2", {}, editing ? widgetHandle(card, item, position, false, title) : title), content);
+  if (editing || !separator) {
+    card.append(h("h2", {}, editing ? widgetHandle(card, item, position, false, title) : title));
+  }
+  card.append(content);
   placeWidget(card, position);
   if (market && item.market && ["chart", "table", "both"].includes(item.display)) {
     content.append(priceForecast(item, price?.forecast));
@@ -807,9 +835,10 @@ function userPage() {
   }
   return h("div", {class: "stack"}, panel("Add a widget", form([
     field("Widget type", select("widget", options(data.widgets, item => item.label))),
-    field("Widget name", input("name", "text", {maxlength: 120}))
+    field("Widget name (optional)", input("name", "text", {maxlength: 120, required: false}))
   ], "Create widget", async values => {
-    const item = {...values, id: crypto.randomUUID(), position: nextPosition()};
+    const item = {...values, name: values.name.trim() || data.widgets.find(widget => widget.id === values.widget).label,
+      id: crypto.randomUUID(), position: nextPosition(values.widget)};
     await saveLayout([...data.layout, item]);
     configureWidget(data.layout.find(entry => entry.id === item.id));
   }), h("p", {class: "muted"}, "Drag a card by its title or resize it from the lower-right corner. Set exact dimensions under Configure.")), cards);

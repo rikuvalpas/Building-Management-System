@@ -1,5 +1,7 @@
 [
   {"id":"room-temperature","label":"Room temperature","metric":"room_c","unit":"°C","decimals":1},
   {"id":"set-temperature","label":"Set temperature","metric":"set_c","unit":"°C","decimals":1},
-  {"id":"outdoor-temperature","label":"Outdoor temperature","metric":"outside_c","unit":"°C","decimals":1}
+  {"id":"outdoor-temperature","label":"Outdoor temperature","metric":"outside_c","unit":"°C","decimals":1},
+  {"id":"horizontal-separator","label":"Horizontal separator","metric":"","unit":"","decimals":0,"source":"separator"},
+  {"id":"vertical-separator","label":"Vertical separator","metric":"","unit":"","decimals":0,"source":"separator"}
 ]

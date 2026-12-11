@@ -6,7 +6,7 @@ from pathlib import Path, PurePosixPath
 import tarfile
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = "0.5.2"
+VERSION = "0.6.2"
 CORE = "bms-server"
 SHARE = "usr/share/bms/"
 
@@ -62,6 +62,8 @@ def main():
     }.items():
         core_files[destination] = ((ROOT / "packaging" / name).read_bytes(), 0o644)
     core_files["usr/share/doc/bms-server/README.md"] = ((ROOT / "README.md").read_bytes(), 0o644)
+    core_files["usr/share/doc/bms-server/LOCAL_CERTIFICATES.md"] = (
+        (ROOT / "docs/LOCAL_CERTIFICATES.md").read_bytes(), 0o644)
     core_files[SHARE + "migrate_panasonic.py"] = ((ROOT / "scripts/migrate_panasonic.py").read_bytes(), 0o644)
     core_files["usr/share/doc/bms-server/PANASONIC_MIGRATION.md"] = (
         (ROOT / "scripts/PANASONIC_MIGRATION.md").read_bytes(), 0o644)
@@ -90,9 +92,9 @@ if [ -d /run/systemd/system ]; then
 fi"""),
             })
     for module, title in (("district", "District heating equipment adapter"), ("panasonic", "Panasonic CZ25 equipment adapter")):
-        package("bms-" + module, title, f"{CORE} (>= {VERSION}), {CORE} (<< 0.6)",
+        package("bms-" + module, title, f"{CORE} (>= {VERSION}), {CORE} (<< 0.7)",
                 stage(ROOT / "modules" / module, SHARE + "modules/" + module + "/"))
-    package("bms-widget-energy", "Electricity consumption and price widgets", f"{CORE} (>= {VERSION}), {CORE} (<< 0.6)",
+    package("bms-widget-energy", "Electricity consumption and price widgets", f"{CORE} (>= {VERSION}), {CORE} (<< 0.7)",
             {SHARE + "widget-modules/energy.json": ((ROOT / "modules/energy/widgets.json").read_bytes(), 0o644)})
 
 
