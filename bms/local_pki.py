@@ -144,7 +144,14 @@ class LocalPki:
         self.audit(now, actor, assignment["site"], "switch_ca", assignment["device"],
                    assignment["ca"] + " → " + ca["fingerprint"])
 
-    def exchange(self, device, asset, site, body, now, *, offline_actor=None):
+    def limit(self, device, now):
+        window = int(now.timestamp()) // 60
+        count = self.db.execute("""INSERT INTO lan_rate VALUES(?,?,1)
+            ON CONFLICT(device) DO UPDATE SET attempts=CASE WHEN window=excluded.window THEN attempts+1 ELSE 1 END,
+            window=excluded.window RETURNING attempts""", (device, window)).fetchone()[0]
+        check(count <= 12, 429, "rate_limited", "Retry certificate enrollment later.")
+
+    def exchange(self, device, asset, site, body, now, *, offline_actor=None, automatic=False):
         fields = {"profile", "operation", "request_id"}
         check(body.get("profile") == PROFILE, 409, "profile_unsupported", "Unsupported local certificate profile.")
         request_id = body.get("request_id")
@@ -152,17 +159,14 @@ class LocalPki:
         assignment = self.assignment(device, asset, site)
         check(assignment, 403, "assignment_missing", "Assign this gateway a site and hostname first.")
         if offline_actor is None:
-            window = int(now.timestamp()) // 60
-            count = self.db.execute("""INSERT INTO lan_rate VALUES(?,?,1)
-                ON CONFLICT(device) DO UPDATE SET attempts=CASE WHEN window=excluded.window THEN attempts+1 ELSE 1 END,
-                window=excluded.window RETURNING attempts""", (device, window)).fetchone()[0]
-            if count > 12:
-                return 429, {"code": "rate_limited", "error": "Retry certificate enrollment later.", "retry_after_s": 60}
+            self.limit(device, now)
         record = self.one("SELECT * FROM lan_request WHERE device=? AND request_id=?", device, request_id)
         operation = body.get("operation")
         if operation == "ack" and offline_actor is None:
             check(set(body) in (fields | {"leaf_sha256", "state"}, fields | {"leaf_sha256", "state", "reason"}),
                   400, "request_invalid", "Invalid acknowledgement fields.")
+            check(not assignment["rollover"] or automatic, 409, "rollout_not_authorized",
+                  "Use the authorized rollout to confirm an issuer change.")
             return self.ack(assignment, record, body, now)
         check(operation == "enroll" and set(body) == fields | {"csr_pem"}, 400, "request_invalid",
               "Invalid certificate operation or payload.")
@@ -195,7 +199,7 @@ class LocalPki:
                     (SELECT sequence FROM lan_request WHERE device=? ORDER BY sequence DESC LIMIT 64)
                     AND state!='installed'""", (device, device))
                 self.audit(now, offline_actor or device, site, "request", request_id, csr_digest)
-            if not assignment["approved"] or (assignment["rollover"] and offline_actor is None):
+            if not assignment["approved"] or (assignment["rollover"] and offline_actor is None and not automatic):
                 return 202, {"state": "pending_approval", "retry_after_s": 60}
             ca = x509.load_pem_x509_certificate(issuer["pem"].encode())
             try:
@@ -209,7 +213,7 @@ class LocalPki:
                             utc(leaf.not_valid_before_utc), utc(leaf.not_valid_after_utc), int(offline_actor is not None), device, request_id))
             record = self.one("SELECT * FROM lan_request WHERE device=? AND request_id=?", device, request_id)
             self.audit(now, offline_actor or device, site, "issue", request_id, fingerprint)
-        if not assignment["approved"] or (assignment["rollover"] and offline_actor is None):
+        if not assignment["approved"] or (assignment["rollover"] and offline_actor is None and not automatic):
             return 202, {"state": "pending_approval", "retry_after_s": 60}
         return 200, self.bundle(record, issuer)
 

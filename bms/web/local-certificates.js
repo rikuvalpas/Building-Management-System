@@ -55,6 +55,13 @@ function certificateInventory(state, request, refresh) {
     const eligible = admin ? assets : assets.filter(asset => asset.active);
     const result = h("div", {class: "stack"});
     const assetSelect = select("asset", options(eligible, item => item.name));
+    const useInvitation = input("use_invitation", "checkbox", {required: false, checked: admin});
+    const replaceToken = input("replace_token", "checkbox", {required: false, disabled: admin});
+    useInvitation.addEventListener("change", () => {
+      replaceToken.disabled = useInvitation.checked;
+      if (replaceToken.disabled) replaceToken.checked = false;
+    });
+    let codeTimer;
     const hostnameInput = input("hostname", "text", {maxlength: 253, placeholder: "heating.home.arpa"});
     assetSelect.addEventListener("change", () => {
       hostnameInput.value = gateways.find(gateway => gateway.asset === assetSelect.value)?.hostname || "";
@@ -64,12 +71,24 @@ function certificateInventory(state, request, refresh) {
       h("p", {}, "BMS uses the location’s active CA. If the location has no CA, BMS creates one for an administrator."),
       eligible.length ? form([
         field("District heating asset", assetSelect), field("Gateway LAN DNS name", hostnameInput),
-        admin ? h("label", {class: "check-label"}, input("replace_token", "checkbox", {required: false}),
-          "Replace the existing cloud token") : null
+        admin ? h("label", {class: "check-label"}, useInvitation, "Use a pairing code (firmware 1.11.0 or later)") : null,
+        admin ? h("label", {class: "check-label"}, replaceToken, "Replace the existing cloud token") : null
       ], "Prepare gateway", async values => {
         if (values.replace_token === "on" && !confirm("Replace this gateway’s cloud token? Its old token stops working immediately.")) return;
+        clearTimeout(codeTimer);
         result.replaceChildren();
-        const prepared = await request("prepare", scoped({...values, replace_token: values.replace_token === "on"}));
+        const prepared = await request("prepare", scoped({...values, replace_token: values.replace_token === "on",
+          use_invitation: values.use_invitation === "on"}));
+        if (prepared.code) {
+          const code = input("code", "text", {value: prepared.code, readonly: true});
+          const clear = () => { code.removeAttribute("value"); code.value = ""; code.disabled = true; };
+          result.replaceChildren(h("p", {}, "Enter PAIR → Cloud relay in the gateway’s USB console."),
+            field("Cloud exchange URL", input("exchange", "text", {value: prepared.exchange_url, readonly: true})),
+            field("Pairing code (valid for five minutes)", code), button("Hide code", clear),
+            button("Refresh certificate status", refresh));
+          codeTimer = setTimeout(clear, prepared.expires_in_s * 1000);
+          return;
+        }
         const secret = prepared.token ? h("pre", {class: "token"}, prepared.token) : null;
         result.replaceChildren(
           h("p", {}, "Approved for " + prepared.hostname + ". Close Serial Monitor before running the USB tool."),
@@ -163,6 +182,24 @@ function certificateInventory(state, request, refresh) {
             input("fingerprint", "text", {pattern: "[0-9a-f]{64}", maxlength: 64}))], "Confirm USB installation",
             values => apply("confirm-usb", assigned({request_id: item.request_id, ...values}))) : null)
       ]), "No certificate requests.");
+      const rollout = gateway.automatic_rollover;
+      const distributing = rollout?.state === "distributing";
+      const rolling = distributing || ["authorized", "verifying"].includes(rollout?.state);
+      const rollover = panel("Automatic CA rollover",
+        h("p", {}, "Requires compatible gateway and Indoor GUI firmware. Find each panel ID under System Settings → Pair BSB-LAN Gateway. The gateway switches after every listed panel stages the new CA. Retire the old CA after every listed panel reconnects."),
+        rollout ? h("p", {}, "Rollout: " + rollout.state + " · " +
+          rollout.panels.filter(panel => panel.ready).length + " of " + rollout.panels.length + " panels ready · " +
+          rollout.panels.filter(panel => panel.connected).length + " connected to the replacement") : null,
+        rollout ? h("ul", {}, ...rollout.panels.map(panel =>
+          h("li", {}, panel.panel + " · " + (panel.connected ? "Connected with replacement CA" :
+            panel.ready ? "Replacement CA staged" : "Waiting for panel")))) : null,
+        distributing && asset.active ? act("Cancel rollout", "rollover-cancel", assigned({})) : null,
+        asset.active && !rolling && replacements.length ? form([
+          field("Replacement CA", select("ca", options(replacements, caLabel))),
+          field("Panel IDs (one per line)", h("textarea", {name: "panels", rows: 3, required: true, maxlength: 2080}))
+        ], "Start automatic trust rollout", values => apply("rollover-start", assigned({
+          ca: values.ca, panels: values.panels.split(/\s+/).filter(Boolean)
+        }))) : null);
       return panel(asset.name,
         h("p", {}, "LAN DNS: " + gateway.hostname + " · HTTPS port 8443 by default"),
         h("p", {}, "Last cloud check-in: " + (gateway.last_seen || "Unavailable since server start")),
@@ -172,15 +209,16 @@ function certificateInventory(state, request, refresh) {
         h("p", {}, "Last confirmed installed leaf: ", h("code", {}, installed?.fingerprint || "—")),
         asset.active ? act(gateway.approved ? "Pause enrollment" : "Approve enrollment",
           "approve", assigned({enabled: !gateway.approved})) : h("p", {}, "Gateway credential is revoked."),
-        h("h3", {}, "Offline signing request"), asset.active ? offline : null, result,
+        rollover,
+        h("h3", {}, "Offline signing request"), asset.active && !rolling ? offline : null, result,
         h("h3", {}, "Indoor GUI microSD files"), h("p", {},
           "Keep gateway.txt private. The local bearer stays in this browser during export."),
         bundle, button("Download gateway-ca.pem", () => certificateFile("gateway-ca.pem", ca.pem)), dual,
-        asset.active && replacements.length ? form([
+        asset.active && !rolling && replacements.length ? form([
           field("Replacement CA", select("ca", options(replacements, caLabel))),
           h("label", {class: "check-label"}, input("panels_ready", "checkbox"), "All panels trust both CAs")
         ], "Switch issuing CA", values => apply("switch", assigned({...values, panels_ready: values.panels_ready === "on"}))) : null,
-        asset.active ? form([
+        asset.active && !rolling ? form([
           field("New LAN DNS name", input("hostname", "text", {maxlength: 253})),
           h("label", {class: "check-label"}, input("usb_ready", "checkbox"), "Ready to commission the new name over USB")
         ], "Change hostname", values => apply("rename", assigned({...values, usb_ready: values.usb_ready === "on"}))) : null,

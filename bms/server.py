@@ -10,6 +10,7 @@ import hashlib
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import importlib.util
+from ipaddress import ip_address
 import json
 import math
 import os
@@ -26,13 +27,18 @@ if __package__:
     from .temperature_alerts import TemperatureAlerts
     from .local_pki import LocalPki, PkiError, PATH as LOCAL_PKI_PATH, MAX_BODY as LOCAL_PKI_MAX, SCHEMA as PKI_SCHEMA
     from .pki_portal import CertificatePortal
+    from .ca_rollover import AutoRollover, ROLLOVER_PROFILE, SCHEMA as ROLLOVER_SCHEMA
+    from .device_pairing import DevicePairing, PairingError, MAX_BODY as PAIR_MAX, SCHEMA as PAIR_SCHEMA
 else:
     from auth.market_prices import MARKETS, MarketPrices
     from temperature_alerts import TemperatureAlerts
     from local_pki import LocalPki, PkiError, PATH as LOCAL_PKI_PATH, MAX_BODY as LOCAL_PKI_MAX, SCHEMA as PKI_SCHEMA
     from pki_portal import CertificatePortal
+    from ca_rollover import AutoRollover, ROLLOVER_PROFILE, SCHEMA as ROLLOVER_SCHEMA
+    from device_pairing import DevicePairing, PairingError, MAX_BODY as PAIR_MAX, SCHEMA as PAIR_SCHEMA
 
 ROOT = Path(__file__).resolve().parent
+VERSION = (ROOT / "VERSION.txt").read_text().strip()
 COOKIES = {name: "__Host-bms-" + name for name in ("user", "admin", "pending")}
 PARENTS = {"location": {"organization"}, "building": {"location"}, "apartment": {"building"},
            "room": {"building", "apartment"}, "zone": {"location", "building", "apartment"}}
@@ -100,9 +106,11 @@ class State:
                 raise ValueError("Legacy BMS accounts exist. Back up the database and migrate them before upgrading.")
             self.db.executescript("BEGIN IMMEDIATE; DROP TABLE dashboards; DROP TABLE grants; "
                                   "DROP TABLE sessions; DROP TABLE users; COMMIT;")
-        self.db.executescript(SCHEMA + PKI_SCHEMA)
+        self.db.executescript(SCHEMA + PKI_SCHEMA + PAIR_SCHEMA + ROLLOVER_SCHEMA)
+        self.device_pairing = DevicePairing(self, digest)
         self.device_cipher = None
         self.local_pki = LocalPki(self.db, None)
+        self.ca_rollover = AutoRollover(self.local_pki)
         self.pki_admin_totp = None
         self.modules = {}
         self.adapters = {}
@@ -171,6 +179,15 @@ class State:
                     "SELECT address,name FROM district_ble_names WHERE asset_id=?", asset["id"])}
                 for sensor in status["ble_sensors"]:
                     sensor["name"] = names.get(sensor["address"], sensor["address"])
+                if "lan_sensors" in status:
+                    status["lan_sensors"] = [dict(slot) for slot in status["lan_sensors"]]
+                for slot in status.get("lan_sensors", []):
+                    host = slot["host"]
+                    if re.fullmatch(r"ble[0-9a-f]{12}", host):
+                        address = ":".join(host[index:index + 2] for index in range(3, 15, 2))
+                        slot.update(kind="ble", address=address, name=names.get(address, address))
+                    elif host:
+                        slot.update(kind="ip", name=host)
             return status
         sample = self.one("SELECT * FROM samples WHERE asset_id=?", asset["id"])
         if asset["kind"] == "sensor" and sample and time.time() - sample["observed"] < 900:
@@ -209,6 +226,7 @@ class State:
                 "probe": True, "service": "rvd125-gateway-v3", "protocol_version": 3
             }:
                 result["local_pki"] = self.local_pki.capability(device["id"], asset["id"], self.asset_site(asset))
+                result["local_pki"]["rollover_profile"] = ROLLOVER_PROFILE
             return code, result
         before = adapter.relay.saved_schedule
         status, result = adapter.exchange(body, time.monotonic(), device["id"], asset["id"])
@@ -338,12 +356,14 @@ class State:
                 require(old, "Register the device first")
                 self.db.execute("DELETE FROM device_credentials WHERE device_id=?", (old["id"],))
                 self.db.execute("UPDATE devices SET token=NULL WHERE id=?", (old["id"],))
+                self.device_pairing.invalidate(old["id"])
                 self.adapters.pop(asset["id"], None)
             else:
                 require(self.device_cipher, "Token encryption is unavailable", 503)
                 token = secrets.token_hex(32)
                 encrypted = self.device_cipher.encrypt(token.encode()).decode()
                 device_id = old["id"] if old else new_id
+                self.device_pairing.invalidate(device_id)
                 self.db.execute("INSERT INTO devices VALUES(?,?,?) ON CONFLICT(asset_id) DO UPDATE SET token=excluded.token",
                                 (device_id, asset["id"], digest(token)))
                 self.db.execute("""INSERT INTO device_credentials VALUES(?,?)
@@ -559,12 +579,36 @@ class Handler(BaseHTTPRequestHandler):
             return ""
         return cookie.value if cookie else ""
 
+    def pair_device(self, state):
+        require(not self.headers.get("Origin") and not self.headers.get("Sec-Fetch-Mode"),
+                "Use the gateway’s USB pairing menu.", 403)
+        source = self.headers.get_all("X-BMS-Client", [])
+        require(ip_address(self.client_address[0]).is_loopback and len(source) == 1,
+                "Pairing source verification is unavailable. Check the reverse proxy.", 503)
+        try:
+            client = ip_address(source[0]).compressed
+        except ValueError as exc:
+            raise RequestError(503, "Pairing source verification is unavailable. Check the reverse proxy.") from exc
+        access = self.server.access
+        try:
+            with access.conn:
+                access.rate("gateway-pair:" + digest(client), 30, 300)
+        except ValueError as exc:
+            raise RequestError(429, "Too many pairing attempts. Wait before retrying.") from exc
+        try:
+            body = self.body(PAIR_MAX)
+        except (ValueError, RecursionError, TimeoutError) as exc:
+            raise RequestError(400, "Invalid gateway pairing request.") from exc
+        return state.device_pairing.redeem(body, time.time(), self.headers.get("Authorization"))
+
     def handle_request(self, method):
         state = self.server.state
         host = self.headers.get("Host", "").lower()
         portal = self.server.hosts.get(host)
         require(portal, "Unknown website", 404)
         path = urlsplit(self.path).path
+        if method == "POST" and self.path == "/device/pair" and portal == "user":
+            return 200, self.pair_device(state), None
         if method == "POST" and path == "/device/exchange" and portal == "user":
             return (*state.device_exchange(self.headers.get("Authorization", ""), self.body()), None)
         if method == "POST" and self.path == LOCAL_PKI_PATH and portal == "user":
@@ -573,8 +617,9 @@ class Handler(BaseHTTPRequestHandler):
                 if asset["kind"] != "district":
                     raise PkiError(403, "gateway_forbidden", "Certificate enrollment is limited to district gateways.")
                 body = self.body(LOCAL_PKI_MAX)
-                code, result = state.local_pki.exchange(device["id"], asset["id"], state.asset_site(asset), body,
-                                                        datetime.now(timezone.utc))
+                issuer = state.ca_rollover if body.get("profile") == ROLLOVER_PROFILE else state.local_pki
+                code, result = issuer.exchange(device["id"], asset["id"], state.asset_site(asset), body,
+                                               datetime.now(timezone.utc))
                 if len(json.dumps(result).encode()) > 16384:
                     raise PkiError(503, "issuer_unavailable", "Certificate response exceeds the profile limit.")
                 return code, result, None
@@ -633,13 +678,20 @@ class Handler(BaseHTTPRequestHandler):
                 return code, result, None
         if method == "GET":
             if path == "/api/account":
-                return 200, {**user, "certificate_access": bool(user["admin"] or certificates.sites(user))}, None
+                return 200, {**user, "certificate_access": bool(user["admin"] or certificates.sites(user)),
+                             **({"version": VERSION} if portal == "admin" else {})}, None
             if path == "/api/data":
                 data = state.admin_data() if portal == "admin" else state.user_data(user)
                 return 200, data, None
         if method == "POST":
             if portal == "admin" and path in {"/api/admin/district-settings", "/api/admin/district-ble-name"}:
                 return (*state.district_admin(path.removeprefix("/api/admin/"), body, user), None)
+            if portal == "admin" and path in {"/api/admin/gateway-register", "/api/admin/gateway-pair-invite"}:
+                require(set(body) == {"asset_id"} and isinstance(body["asset_id"], str) and
+                        0 < len(body["asset_id"]) <= 120, "Select a district heating asset.")
+                if path == "/api/admin/gateway-register":
+                    return 200, {"device_id": state.device_pairing.register(body["asset_id"])}, None
+                return 200, state.device_pairing.invite(body["asset_id"], access.origins["user"], time.time()), None
             if portal == "admin" and path.startswith("/api/admin/"):
                 return 200, state.admin_change(path.removeprefix("/api/admin/"), body, user), None
             if portal == "user" and path == "/api/dashboard":
@@ -675,8 +727,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             with self.server.state.db:
                 code, data, cookie = self.handle_request(method)
-        except PkiError as exc:
-            code, data, cookie = exc.status, {"error": str(exc), "code": exc.code}, None
+        except (PkiError, PairingError) as exc:
+            code, data, cookie = exc.status, {"error": str(exc), **({"code": exc.code} if isinstance(exc, PkiError) else {})}, None
         except RequestError as exc:
             code, data, cookie = exc.status, {"error": str(exc)}, None
         except sqlite3.IntegrityError:
@@ -693,7 +745,14 @@ class Handler(BaseHTTPRequestHandler):
 
 
 class PortalServer(HTTPServer):
+    next_invite_cleanup = 0
+
     def service_actions(self):
+        now = time.monotonic()
+        if now >= self.next_invite_cleanup:
+            with self.state.db:
+                self.state.device_pairing.cleanup(time.time())
+            self.next_invite_cleanup = now + 60
         self.access.cleanup()
         self.state.temperature_alerts.check(self.access, time.monotonic())
 

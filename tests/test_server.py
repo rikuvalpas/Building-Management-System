@@ -61,9 +61,13 @@ class ServerTest(unittest.TestCase):
         self.server = SimpleNamespace(state=state, access=access, hosts={"user.test": "user", "admin.test": "admin"})
         self.admin = self.login("admin")
 
-    def request(self, portal, path, body=None, *, cookie=None, token=None, origin=None):
+    def request(self, portal, path, body=None, *, cookie=None, token=None, origin=None, client=None):
         host = portal + ".test"
-        headers = {"Host": host, "Origin": origin or "https://" + host}
+        headers = {"Host": host}
+        if origin is not False:
+            headers["Origin"] = origin or "https://" + host
+        if client is not None:
+            headers["X-BMS-Client"] = client
         if cookie:
             headers["Cookie"] = cookie
         if token:
@@ -204,6 +208,34 @@ class ServerTest(unittest.TestCase):
                                                                          "password": "new fixture password"})[0], 200)
         self.assertEqual(self.request("user", "/api/account", cookie=active)[0], 401)
         self.assertEqual(self.sign_in("user", "resident.one", "new fixture password")[0], 200)
+
+    def test_panasonic_room_temperature_widget_uses_selected_external_slot(self):
+        asset = self.setup_assets()["panasonic"]
+        user = self.create_user("room-widget")
+        self.mutate("grant", user=user, scope="asset", target=asset, role="view")
+        cookie = self.login("user", "room-widget")
+        token = self.mutate("issue", asset=asset)["token"]
+        report = {"boot_id": "0000000000000001", "change_mask": 7,
+                  "state": [65, 42, 0, 0, 0, 0], "room_c": 20,
+                  "clock_delay_s": 0, "clock_overdue": False,
+                  "room_sensor_config": {"hosts": ["192.168.1.21", "192.168.1.22", "", ""],
+                                         "reference": 1, "revision": 1},
+                  "room_sensors": [{"slot": 1, "id": "a" * 12, "temperature_c": 22.5, "humidity_pct": 45},
+                                   {"slot": 2, "id": "b" * 12, "temperature_c": 18.5, "humidity_pct": 42}]}
+
+        def verify(sequence, expected):
+            code, response = self.exchange(token, {**report, "sequence": sequence})
+            self.assertEqual(code, 200, response)
+            dashboard = self.request("user", "/api/data", cookie=cookie)[1]
+            widget = next(item for item in dashboard["widgets"] if item["id"] == "room-temperature")
+            selected = next(item for item in dashboard["assets"] if item["id"] == asset)
+            self.assertEqual(selected["status"][widget["metric"]], expected)
+
+        verify(1, 22.5)
+        report["room_sensor_config"].update(reference=2, revision=2)
+        verify(2, 18.5)
+        report["room_sensors"][1].update(id="", temperature_c=None, humidity_pct=None)
+        verify(3, 20)
 
     def test_device_confirmed_panasonic_schedule_and_cache(self):
         ids = self.setup_assets()
@@ -455,6 +487,98 @@ class ServerTest(unittest.TestCase):
             self.assertEqual(self.request("admin", "/api/local-certificates/unlock", {"code": code(initial, now + 180)},
                                           cookie=self.admin)[0], 403)
 
+    def test_gateway_invitation_is_scoped_and_commit_is_retryable(self):
+        ids = self.setup_assets()
+        first = ids["district"]
+        prior_token = self.mutate("issue", asset=first)["token"]
+        self.mutate("asset", name="second gateway", kind="district", entity=ids["building"])
+        second = next(asset["id"] for asset in self.admin_data()["assets"] if asset["name"] == "second gateway")
+        state = self.server.state
+        admin_path = "/api/admin/gateway-pair-invite"
+        pair_path = "/device/pair"
+
+        def invite(asset):
+            return self.request("admin", admin_path, {"asset_id": asset}, cookie=self.admin)[:2]
+
+        def register(asset):
+            return self.request("admin", "/api/admin/gateway-register", {"asset_id": asset}, cookie=self.admin)[:2]
+
+        def request(code, token, operation="stage"):
+            return {"profile": "rvd125-gateway-pair-v1", "operation": operation, "device_type": "rvd125-gateway",
+                    "firmware_version": "1.11.0-dev", "code": code, "token": token}
+
+        def redeem(body, client="192.0.2.20", bearer=None):
+            return self.request("user", pair_path, body, origin=False, client=client, token=bearer)[:2]
+
+        self.assertEqual(register(ids["panasonic"])[0], 404)
+        self.assertEqual(invite(second)[0], 404)
+        second_device = register(second)[1]["device_id"]
+        self.assertEqual(register(second), (200, {"device_id": second_device}))
+        status, initial = invite(first)
+        self.assertEqual(status, 200, initial)
+        first_invite = invite(first)[1]
+        second_invite = invite(second)[1]
+        self.assertRegex(first_invite["code"], r"^[A-Z2-7]{16}$")
+        self.assertEqual(first_invite["expires_in_s"], 300)
+        self.assertEqual(first_invite["exchange_url"], "https://user.test/device/exchange")
+        new_token, second_token = "a" * 64, "b" * 64
+        body = request(first_invite["code"], new_token)
+        self.assertEqual(self.request("user", pair_path, body, origin=False)[0], 503)
+        self.assertEqual(self.request("user", pair_path, body, client="192.0.2.20")[0], 403)
+        self.assertEqual(redeem({**body, "firmware_version": "z" * 1024})[0], 413)
+        self.assertEqual(redeem({**body, "asset_id": second})[0], 400)
+        self.assertEqual(redeem(body, bearer=second_token)[0], 400)
+        self.assertEqual(redeem(request(initial["code"], new_token))[0], 403)
+        self.assertEqual(redeem({**body, "operation": "commit"})[0], 409)
+
+        envelope = {"service": "rvd125-gateway-v3", "protocol_version": 3, "boot_id": 10}
+        report = dict.fromkeys(protocol.REPORT_FIELDS)
+        report["revision"] = 1
+        self.assertEqual(self.exchange(prior_token, {**envelope, **report, "sequence": 1,
+                                                    "change_mask": protocol.REPORT_ALL})[0], 200)
+        relay = state.adapters[first].relay
+        telemetry = relay.telemetry.copy()
+        self.assertTrue(relay.online(time.monotonic()))
+        status, staged = redeem(body)
+        self.assertEqual(status, 200, staged)
+        self.assertFalse(staged["paired"])
+        self.assertEqual(staged["asset_id"], first)
+        self.assertEqual(self.exchange(new_token, {"probe": True})[0], 401)
+        self.assertEqual(self.exchange(prior_token, {"probe": True})[0], 200)
+        self.assertEqual(redeem(request(second_invite["code"], new_token))[0], 409)
+        second_body = request(second_invite["code"], second_token)
+        self.assertEqual(redeem(second_body)[0], 200)
+        self.assertEqual(redeem({**body, "token": second_token})[0], 409)
+        committed = {**body, "operation": "commit"}
+        status, result = redeem(committed, bearer=new_token)
+        self.assertEqual(status, 200, result)
+        self.assertTrue(result["paired"])
+        self.assertEqual(relay.telemetry, telemetry)
+        self.assertFalse(relay.online(time.monotonic()))
+        self.assertEqual(redeem(committed), (200, result))
+        self.assertEqual(self.exchange(prior_token, {"probe": True})[0], 401)
+        probe = {"probe": True, "service": "rvd125-gateway-v3", "protocol_version": 3}
+        self.assertEqual(self.exchange(new_token, probe)[1]["asset_id"], first)
+        self.assertFalse(relay.online(time.monotonic()))
+        self.assertEqual(self.exchange(new_token, {**envelope, "sequence": 2, "change_mask": 0})[0], 428)
+        self.assertEqual(redeem({**second_body, "operation": "commit"})[1]["asset_id"], second)
+        self.assertEqual(self.exchange(second_token, probe)[1]["asset_id"], second)
+        self.assertEqual(self.exchange(new_token, {**envelope, **report, "sequence": 1,
+                                                  "change_mask": protocol.REPORT_ALL})[0], 200)
+        self.assertTrue(relay.online(time.monotonic()))
+        self.assertEqual(self.mutate("reveal-device", asset=first)["token"], new_token)
+        self.mutate("revoke-device", asset=first)
+        self.assertEqual(redeem(committed)[0], 409)
+        expired = invite(first)[1]
+        with state.db:
+            state.db.execute("UPDATE gateway_invites SET expires=0 WHERE asset=?", (first,))
+        self.assertEqual(redeem(request(expired["code"], "c" * 64))[0], 403)
+
+        for _ in range(30):
+            self.assertEqual(redeem({}, client="192.0.2.55")[0], 400)
+        self.assertEqual(redeem({}, client="192.0.2.55")[0], 429)
+        self.assertEqual(redeem({}, client="192.0.2.56")[0], 400)
+
     def test_guided_gateway_setup_reuses_site_ca_and_device_token(self):
         ids = self.setup_assets()
         state = self.server.state
@@ -485,6 +609,16 @@ class ServerTest(unittest.TestCase):
         assignments = state.rows("SELECT ca,approved FROM lan_assignment")
         self.assertEqual(len({item["ca"] for item in assignments}), 1)
         self.assertTrue(all(item["approved"] for item in assignments))
+        self.mutate("asset", name="code gateway", kind="district", entity=ids["building"])
+        code_id = next(asset["id"] for asset in self.admin_data()["assets"] if asset["name"] == "code gateway")
+        status, invitation, _ = self.request("admin", path, {"site": ids["location"], "asset": code_id,
+            "hostname": "code.heating.test", "use_invitation": True}, cookie=self.admin)
+        self.assertEqual(status, 200, invitation)
+        self.assertIn("code", invitation)
+        self.assertNotIn("token", invitation)
+        self.assertIsNone(state.one("SELECT token FROM devices WHERE asset_id=?", code_id)["token"])
+        assigned = state.one("SELECT hostname,approved FROM lan_assignment WHERE asset=?", code_id)
+        self.assertEqual((assigned["hostname"], assigned["approved"]), ("code.heating.test", 1))
 
     def test_certificate_operator_is_limited_to_assigned_location(self):
         ids = self.setup_assets()
@@ -598,8 +732,73 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(exchange(ack)[0], 409)
         self.assertEqual(admin("ca-state", ca=ca, state="retired")[0], 200)
         self.assertEqual(admin("ca-state", ca=replacement, state="active")[0], 200)
+        self.assertEqual(admin("create-ca", name="Automatic rollover CA")[0], 200)
+        third = inventory()["authorities"][2]
+        self.assertEqual(admin("rollover-start", asset=asset, ca=third["id"], panels=["panel-a", "panel-b"])[0], 200)
+        rollover = {"profile": "rvd125-ca-rollover-v1"}
+        # The normal device rate window has already been exercised above.
+        with state.db:
+            state.db.execute("DELETE FROM lan_rate")
+        status, plan = exchange({**rollover, "operation": "status"})
+        self.assertEqual(status, 200, plan)
+        self.assertEqual(plan["state"], "distributing")
+        manifest = json.loads(plan["manifest"])
+        authority = x509.load_pem_x509_certificate(staged["ca_pem"].encode())
+        authority.public_key().verify(base64.b64decode(plan["signature"]), plan["manifest"].encode(),
+                                      ec.ECDSA(hashes.SHA256()))
+        self.assertEqual(manifest["new_ca_sha256"], third["fingerprint"])
+        self.assertEqual(manifest["old_ca_sha256"], staged["ca_sha256"])
+        phase = {**rollover, "rollout_id": plan["rollout_id"]}
+        next_request = {**phase, "operation": "enroll", "request_id": "4" * 32, "csr_pem": csr(hostname)}
+        self.assertEqual(exchange(next_request)[0], 409)
+        ready = {**phase, "operation": "panel-ready", "ca_sha256": third["fingerprint"]}
+        self.assertEqual(exchange({**ready, "panel_id": "unlisted"})[0], 409)
+        self.assertEqual(exchange({**ready, "panel_id": "panel-a"})[0], 200)
+        self.assertEqual(exchange(next_request)[0], 409)
+        self.assertEqual(exchange({**ready, "panel_id": "panel-b"})[0], 200)
+        self.assertEqual(exchange({**rollover, "operation": "status"})[1]["state"], "authorized")
+        legacy = {**request, "request_id": "5" * 32, "csr_pem": csr(hostname)}
+        self.assertEqual(exchange(legacy)[0], 202)
+        status, issued = exchange(next_request)
+        self.assertEqual(status, 200, issued)
+        self.assertEqual(issued["ca_sha256"], third["fingerprint"])
+        installed = {**phase, "operation": "ack", "request_id": next_request["request_id"],
+                     "leaf_sha256": issued["leaf_sha256"], "state": "installed"}
+        self.assertEqual(exchange(installed), (200, {"accepted": True}))
+        self.assertEqual(exchange(installed), (200, {"accepted": True}))
+        self.assertEqual(exchange({**rollover, "operation": "status"})[1]["state"], "verifying")
+        self.assertEqual(admin("ca-state", ca=replacement, state="retired")[0], 409)
+        with state.db:
+            state.db.execute("DELETE FROM lan_rate")
+        connected = {**ready, "operation": "panel-connected"}
+        self.assertEqual(exchange({**connected, "panel_id": "panel-a"})[0], 200)
+        self.assertEqual(admin("ca-state", ca=replacement, state="retired")[0], 409)
+        self.assertEqual(exchange({**connected, "panel_id": "panel-b"})[0], 200)
+        self.assertEqual(exchange({**rollover, "operation": "status"})[1]["state"], "installed")
+        self.assertEqual(admin("ca-state", ca=replacement, state="retired")[0], 200)
+
         self.mutate("revoke-device", asset=asset)
         self.assertEqual(exchange(renewal)[0], 401)
+
+    def test_district_relay_passes_absolute_target_without_a_nominal(self):
+        from modules.district.protocol import REPORT_ALL, REPORT_FIELDS, Relay
+
+        relay = Relay(None, None)
+        full = dict.fromkeys(REPORT_FIELDS)
+        full.update(revision=7, writable=False)
+        envelope = dict(service="rvd125-gateway-v3", protocol_version=3, boot_id=1)
+        relay.exchange(dict(envelope, **full, sequence=1, change_mask=REPORT_ALL,
+                            target_c=None, target_status="unset"), 1)
+        code, queued = relay.enqueue({"revision": 7, "target_c": 22.5}, 2)
+        self.assertEqual(code, 202)
+        received = relay.exchange(dict(envelope, sequence=2, change_mask=0,
+                                       target_c=None, target_status="unset"), 3)
+        self.assertEqual(received["command"], {"id": queued["id"], "revision": 7, "target_c": 22.5})
+        full.update(revision=8, ack=queued["id"], result="gateway accepted")
+        relay.exchange(dict(envelope, **full, sequence=3, change_mask=REPORT_ALL,
+                            target_c=22.5, target_status="nominal_unavailable"), 4)
+        self.assertEqual(relay.status(4)["target_c"], 22.5)
+        self.assertEqual(relay.status(4)["command"]["result"], "gateway accepted")
 
     def test_district_targets_and_ble_names(self):
         ids = self.setup_assets()
@@ -651,6 +850,143 @@ class ServerTest(unittest.TestCase):
         state = self.request("user", "/api/data", cookie=cookie)[1]["assets"][0]["status"]
         self.assertEqual((state["set_c"], state["ble_sensors"], state["writable"]), (None, [], False))
         self.assertEqual(target(22, 2, 23), 409)
+
+        def ble_setting(revision, enabled):
+            return self.request("admin", "/api/admin/district-settings",
+                                {"asset": ids["district"], "revision": revision, "ble_enabled": enabled},
+                                cookie=self.admin)[:2]
+
+        self.assertEqual(ble_setting(1, True)[0], 409)
+        code, accepted = ble_setting(2, True)
+        self.assertEqual(code, 202, accepted)
+        _, response = self.exchange(token, {**envelope, "sequence": 5, "change_mask": 0})
+        self.assertEqual(response["command"], {"id": accepted["id"], "revision": 2, "reduced": True, "ble_enabled": True})
+        report.update(firmware_version="1.12.0", revision=3, writable=False, ble_enabled=True,
+                      ack=accepted["id"], result="gateway accepted")
+        self.assertEqual(self.exchange(token, {**envelope, **report, "sequence": 6,
+                                               "change_mask": protocol.REPORT_ALL})[0], 200)
+        self.assertEqual(ble_setting(3, "false")[0], 400)
+        code, accepted = ble_setting(3, False)
+        self.assertEqual(code, 202, accepted)
+        _, response = self.exchange(token, {**envelope, "sequence": 7, "change_mask": 0})
+        self.assertEqual(response["command"], {"id": accepted["id"], "revision": 3, "ble_enabled": False})
+        report.update(revision=4, ble_enabled=False, ack=accepted["id"])
+        self.assertEqual(self.exchange(token, {**envelope, **report, "sequence": 8,
+                                               "change_mask": protocol.REPORT_ALL})[0], 200)
+        status = self.admin_data()["district"][ids["district"]]
+        self.assertFalse(status["ble_enabled"])
+        self.assertTrue(status["reduced"])
+        self.assertEqual(status["ble_sensors"], [])
+
+    def test_district_ble_room_slot_lifecycle(self):
+        ids = self.setup_assets()
+        asset = ids["district"]
+        token = self.mutate("issue", asset=asset)["token"]
+        self.mutate("asset", name="other heating", kind="district", entity=ids["building"])
+        other = next(item["id"] for item in self.admin_data()["assets"] if item["name"] == "other heating")
+        other_token = self.mutate("issue", asset=other)["token"]
+        address = "a0:b1:c2:d3:e4:f5"
+        host = "blea0b1c2d3e4f5"
+        revision = 7
+        next_sequence = 1
+        report = dict.fromkeys(protocol.REPORT_FIELDS)
+        report.update(firmware_version="1.12.1", revision=revision, ble_enabled=True, reduced=False, writable=True,
+                      feedback=False, source="local", stale_s=600, room_c=20, offset=0, nominal_c=21,
+                      lan_sensor_support=True, ble_sensors=[{"address": address, "temperature_c": 23.5,
+                                                           "humidity_pct": 47, "age_s": 3}],
+                      lan_sensors=[{"slot": 1, "host": "192.168.1.4", "reachable": True,
+                                    "temperature_c": 21, "humidity_pct": 40, "age_s": 2},
+                                   {"slot": 2, "host": ""}])
+
+        def exchange(credential=token, boot=1):
+            nonlocal next_sequence
+            payload = {**report, "service": "rvd125-gateway-v3", "protocol_version": 3, "boot_id": boot,
+                       "sequence": next_sequence, "change_mask": protocol.REPORT_ALL}
+            next_sequence += 1
+            code, response = self.exchange(credential, payload)
+            self.assertEqual(code, 200, response)
+            return response
+
+        def change(**values):
+            return self.request("admin", "/api/admin/district-settings",
+                                {"asset": asset, "revision": revision, **values}, cookie=self.admin)[:2]
+
+        def ack(command, **telemetry):
+            nonlocal revision
+            revision += 1
+            report.update(revision=revision, ack=command["id"], result="gateway accepted", **telemetry)
+            exchange()
+
+        exchange()
+        self.mutate("district-ble-name", asset=asset, address=address, name="North room")
+        self.assertFalse(self.admin_data()["district"][asset]["lan_sensors"][1]["host"])
+        for invalid in ("bleA0b1c2d3e4f5", "blea0:b1:c2:d3:e4:f5", "8.8.8.8", "192.168.01.4"):
+            self.assertEqual(change(sensor_slot=2, sensor_host=invalid)[0], 400)
+        self.assertEqual(change(sensor_slot=True, sensor_host=host)[0], 400)
+        self.assertEqual(change(sensor_slot=5, sensor_host=host)[0], 400)
+        self.assertEqual(change(revision=6, sensor_slot=2, sensor_host=host)[0], 409)
+        report["writable"] = False
+        exchange()
+        code, blocked = change(sensor_slot=2, sensor_host="192.168.1.20")
+        self.assertEqual(code, 409)
+        self.assertIn("PPS write access", blocked["error"])
+        self.assertFalse(self.admin_data()["district"][asset]["configuration_writable"])
+        report["writable"] = True
+        exchange()
+        code, queued_ip = change(sensor_slot=2, sensor_host="192.168.1.20")
+        self.assertEqual(code, 202, queued_ip)
+        self.assertEqual(exchange()["command"]["sensor_host"], "192.168.1.20")
+        report.update(ack=queued_ip["id"], result="rejected")
+        exchange()
+        code, queued = change(sensor_slot=2, sensor_host=host)
+        self.assertEqual(code, 202, queued)
+        self.assertEqual(change(ble_enabled=False)[0], 409)
+        self.assertEqual(exchange(other_token)["change_mask"], 0)
+        wire = exchange()
+        self.assertEqual(wire, {"protocol_version": 3, "target_supported": True, "change_mask": 1, "command":
+                               {"id": queued["id"], "revision": 7, "sensor_slot": 2, "sensor_host": host}})
+        report.update(ack=queued["id"], result="rejected")
+        exchange()
+        status = self.admin_data()["district"][asset]
+        self.assertEqual(status["command"]["result"], "rejected")
+        self.assertIn("v1.12.1 gateway build", status["command"]["error"])
+        self.assertEqual(status["lan_sensors"][1]["host"], "")
+        self.assertEqual(change(sensor_slot=2, sensor_host=host)[0], 202)
+        command = exchange()["command"]
+        slots = [report["lan_sensors"][0], {"slot": 2, "host": host, "temperature_c": 23.5,
+                                           "humidity_pct": 47, "age_s": 3, "reachable": True}]
+        ack(command, lan_sensors=slots)
+        status = self.admin_data()["district"][asset]
+        assigned = status["lan_sensors"][1]
+        self.assertEqual((assigned["kind"], assigned["address"], assigned["name"], assigned["humidity_pct"]),
+                         ("ble", address, "North room", 47))
+        self.assertEqual(status["lan_sensors"][0]["kind"], "ip")
+        self.assertEqual(status["source"], "local")
+        self.assertEqual(change(source="lan2", stale_s=600)[0], 202)
+        ack(exchange()["command"], source="lan2")
+        self.assertEqual(change(sensor_slot=2, sensor_host="")[0], 409)
+        self.assertEqual(change(feedback=True)[0], 202)
+        ack(exchange()["command"], feedback=True, room_c=23.5, room_active=True)
+        self.assertEqual(self.admin_data()["district"][asset]["room_c"], 23.5)
+        report.update(lan_sensors=[slots[0], {**slots[1], "age_s": 601}], room_c=None, room_active=False)
+        exchange()
+        status = self.admin_data()["district"][asset]
+        self.assertEqual(status["source"], "lan2")
+        self.assertFalse(status["room_active"])
+        self.assertFalse(status["lan_sensors"][1]["reachable"])
+        self.assertEqual(status["lan_sensors"][1]["name"], "North room")
+        self.assertEqual(change(ble_enabled=False)[0], 202)
+        ack(exchange()["command"], ble_enabled=False)
+        self.assertFalse(self.admin_data()["district"][asset]["ble_enabled"])
+        # An external change and reboot can restore readings using the same saved slots.
+        report.update(ble_enabled=True, lan_sensors=slots, room_c=23.5, room_active=True)
+        exchange(boot=2)
+        status = self.admin_data()["district"][asset]
+        self.assertTrue(status["room_active"])
+        self.assertTrue(status["ble_enabled"])
+        self.assertEqual(status["source"], "lan2")
+        self.assertEqual(status["lan_sensors"][0]["temperature_c"], 21)
+        self.assertEqual(status["lan_sensors"][1]["temperature_c"], 23.5)
 
     def test_scopes_protocols_and_widgets(self):
         ids = self.setup_assets()

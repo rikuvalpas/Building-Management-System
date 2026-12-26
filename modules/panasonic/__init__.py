@@ -42,7 +42,10 @@ class Adapter:
         state = self.relay.status(now)
         target = state.get("target_half_c") or (state["state"][1] if state["state"] else None)
         power = (state["state"][0] & 15) != 0 if state["state"] else None
-        return {**state, "set_c": target / 2 if target else None, "power_on": power}
+        room = next((sensor["temperature_c"] for sensor in state["room_sensors"]
+                     if sensor["slot"] == state["room_reference"] and sensor["temperature_c"] is not None),
+                    state["room_c"])
+        return {**state, "room_c": room, "set_c": target / 2 if target else None, "power_on": power}
 
     def schedule_status(self, now):
         self.relay.expire(now)

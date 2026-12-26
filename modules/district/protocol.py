@@ -25,13 +25,14 @@ def in_range(value, minimum, maximum):
     return type(value) in (int, float) and minimum <= value <= maximum
 
 
+BLE_SLOT = re.compile(r"ble[0-9a-f]{12}")
 LAN_NETWORKS = tuple(IPv4Network(network) for network in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
 
 
 def lan_host_valid(host):
     if not isinstance(host, str) or len(host) > 15:
         return False
-    if not host:
+    if not host or BLE_SLOT.fullmatch(host):
         return True
     try:
         address = IPv4Address(host)
@@ -77,9 +78,17 @@ class Relay:
         command = self.command
         if command and command["result"] == "queued" and now >= command["expires"]:
             command["result"] = "expired"
-        return {**(self.telemetry if self.online(now) else {}), "online": self.online(now),
-                "protocol_error": self.protocol_error,
-                "command": {key: command[key] for key in ("id", "result")} if command else None}
+        online = self.online(now)
+        telemetry = self.telemetry if online else {key: self.telemetry[key] for key in ("source", "stale_s")
+                                                    if key in self.telemetry}
+        if not online and "lan_sensors" in self.telemetry:
+            telemetry["lan_sensors"] = [
+                {**slot, "reachable": False, "temperature_c": None, "humidity_pct": None, "age_s": None}
+                for slot in self.telemetry["lan_sensors"]
+            ]
+        return {**telemetry, "online": online, "protocol_error": self.protocol_error,
+                "command": {key: command[key] for key in ("id", "result", "error") if key in command}
+                if command else None}
 
     def recent_ble(self, now):
         if not self.online(now) or not self.telemetry.get("ble_enabled"):
@@ -96,14 +105,30 @@ class Relay:
         if type(revision) is not int or not 0 <= revision <= 0xffffffff:
             return 400, {"error": "A valid gateway settings revision is required."}
         body = {key: value for key, value in body.items() if key != "revision"}
-        absolute = set(body) == {"target_c", "nominal_c"}
-        experimental = set(body) == {"reduced", "ble_enabled"}
-        if experimental:
+        absolute = set(body) in ({"target_c"}, {"target_c", "nominal_c"})
+        persistent_target = absolute and self.telemetry.get("target_supported") is True
+        receiver_settings = set(body) in ({"reduced"}, {"ble_enabled"}, {"reduced", "ble_enabled"})
+        if receiver_settings:
             if any(type(body[key]) is not bool for key in body):
-                return 400, {"error": "Both experimental settings must be on or off."}
-            if "reduced" not in self.telemetry:
-                return 409, {"error": "Connect a BSB-LAN Gateway running v1.5.0 to change experimental settings."}
+                return 400, {"error": "Select an on or off setting."}
+            if any(type(self.telemetry.get(key)) is not bool for key in body):
+                return 409, {"error": "The gateway does not report this setting. Check its firmware."}
             change = body
+            version = self.telemetry.get("firmware_version") or ""
+            match = re.fullmatch(r"(\d{1,3})\.(\d{1,3})\.\d{1,3}(?:[-+].*)?", version)
+            if not match or tuple(map(int, match.groups())) < (1, 12):
+                # Older gateways require the two fields together. The revision guard
+                # protects the current value of the field omitted by the caller.
+                if any(type(self.telemetry.get(key)) is not bool for key in ("reduced", "ble_enabled")):
+                    return 409, {"error": "Update the gateway firmware to change this setting."}
+                change = {key: body.get(key, self.telemetry[key]) for key in ("reduced", "ble_enabled")}
+        elif persistent_target:
+            target = body["target_c"]
+            if not in_range(target, 5, 38) or target * 2 != int(target * 2):
+                return 400, {"error": "Choose a room target from 5 to 38 °C in 0.5 °C steps."}
+            change = {"target_c": target}
+        elif absolute and "nominal_c" not in body:
+            return 409, {"error": "Update or reconnect the gateway to save an absolute room target."}
         elif self.telemetry.get("reduced") and (absolute or set(body) in ({"offset"}, {"feedback"})):
             return 409, {"error": "The administrator enabled reduced room setpoint. Normal heating controls are disabled."}
         elif set(body) == {"feedback"} and type(body["feedback"]) is bool:
@@ -115,7 +140,7 @@ class Relay:
                 return 409, {"error": "Upgrade the BSB-LAN Gateway to v1.4.0 to configure LAN sensors."}
             slot, host = body["sensor_slot"], body["sensor_host"]
             if type(slot) is not int or not 1 <= slot <= 4 or not lan_host_valid(host):
-                return 400, {"error": "Choose a slot from 1 to 4 and enter a private IPv4 address, or leave the address blank."}
+                return 400, {"error": "Choose a slot from 1 to 4 and enter a private IPv4 address or a valid BLE sensor ID. Leave it blank to clear the slot."}
             if not host and self.telemetry.get("source") == f"lan{slot}":
                 return 409, {"error": "Choose another room feedback source before removing this sensor."}
             change = body
@@ -149,7 +174,12 @@ class Relay:
         else:
             return 400, {"error": "Choose an available room target or change the room feedback mode."}
         self.status(now)
-        if not self.online(now) or (not experimental and self.telemetry.get("writable") is not True):
+        if not self.online(now):
+            return 409, {"error": "The BSB-LAN gateway is offline. Wait for a fresh check-in and try again."}
+        if not receiver_settings and not persistent_target and self.telemetry.get("writable") is not True:
+            if "sensor_slot" in change or "source" in change:
+                return 409, {"error": "The gateway is online but reports room settings as read-only. "
+                                      "Check PPS bus mode, QAA type 0x52, and PPS write access on the gateway."}
             return 409, {"error": "The room controller is unavailable for adjustments."}
         if revision != self.telemetry.get("revision"):
             return 409, {"error": "Settings changed on the Olimex. Review the current values and try again."}
@@ -174,6 +204,19 @@ class Relay:
                 "Install compatible gateway and server software to restore remote heating control."
             )
             raise GatewayProtocolError(self.protocol_error)
+        # Optional v3 target telemetry is negotiated in the reply and sent outside the legacy change mask.
+        target_report = {}
+        if protocol == CLOUD_PROTOCOL and ("target_c" in body or "target_status" in body):
+            body = body.copy()
+            target = body.pop("target_c", None)
+            state = body.pop("target_status", None)
+            valid_states = ("unset", "reduced", "feedback_off", "pps_unavailable", "room_unavailable",
+                            "nominal_unavailable", "outside_range", "active")
+            if state not in valid_states or (target is None and state != "unset") or (
+                    target is not None and (state == "unset" or not in_range(target, 5, 38)
+                                            or target * 2 != int(target * 2))):
+                raise ValueError("Invalid gateway room-target report.")
+            target_report = {"target_supported": True, "target_c": target, "target_status": state}
         baseline = None
         if protocol == CLOUD_PROTOCOL:
             boot, sequence, mask = (body.get(key) for key in ("boot_id", "sequence", "change_mask"))
@@ -202,6 +245,8 @@ class Relay:
         limits = {"room_c": (0, 45), "outside_c": (-60, 70), "nominal_c": (8, 35)}
         self.telemetry = {key: body[key] if in_range(body.get(key), *bounds) else None
                           for key, bounds in limits.items()}
+        if isinstance(body.get("firmware_version"), str) and len(body["firmware_version"]) <= 64:
+            self.telemetry["firmware_version"] = body["firmware_version"]
         for key in ("reduced", "ble_enabled"):
             if type(body.get(key)) is bool:
                 self.telemetry[key] = body[key]
@@ -216,7 +261,7 @@ class Relay:
                 and in_range(entry.get("humidity_pct"), 0, 100)
                 and in_range(entry.get("age_s"), 0, 599)
             ]
-        self.telemetry.update(revision=revision, cloud_protocol=protocol)
+        self.telemetry.update(revision=revision, cloud_protocol=protocol, **target_report)
         offset = body.get("offset")
         self.telemetry["offset"] = offset if type(offset) is int and -6 <= offset <= 6 else None
         if type(body.get("feedback")) is bool:
@@ -229,7 +274,14 @@ class Relay:
             self.telemetry.update(source=source, stale_s=stale, room_active=body.get("room_active") is True,
                                   room_age_s=int(age) if in_range(age, 0, 86400) else None)
         if body.get("lan_sensor_support") is True:
-            self.telemetry["lan_sensors"] = lan_sensors(body.get("lan_sensors"))
+            slots = lan_sensors(body.get("lan_sensors"))
+            for slot in slots:
+                if BLE_SLOT.fullmatch(slot["host"]) and (
+                    not self.telemetry.get("ble_enabled") or slot["temperature_c"] is None or
+                    (slot["age_s"] is not None and slot["age_s"] >= self.telemetry.get("stale_s", 600))
+                ):
+                    slot.update(reachable=False, temperature_c=None, humidity_pct=None)
+            self.telemetry["lan_sensors"] = slots
         self.telemetry["writable"] = body.get("writable") is True
         self.seen = now
         self.status(now)
@@ -237,6 +289,9 @@ class Relay:
         if command and command["result"] in ("queued", "expired"):
             if body.get("ack") == command["id"] and body.get("result") in ("gateway accepted", "rejected"):
                 command["result"] = body["result"]
+                if command["result"] == "rejected" and BLE_SLOT.fullmatch(command.get("sensor_host", "")):
+                    command["error"] = ("Gateway rejected the BLE slot assignment. Check that it runs "
+                                        "the v1.12.1 gateway build with BLE room slot support or later.")
             elif command["result"] == "queued":
                 if "expected_nominal" in command:
                     if command["expected_nominal"] != self.telemetry["nominal_c"]:
@@ -244,7 +299,7 @@ class Relay:
                             command["result"] = "rejected"
                         return {"command": None}
                     command["dispatched"] = True
-                pending = {key: command[key] for key in ("id", "revision", "offset", "feedback", "source", "stale_s", "sensor_slot", "sensor_host", "reduced", "ble_enabled") if key in command}
+                pending = {key: command[key] for key in ("id", "revision", "offset", "feedback", "source", "stale_s", "sensor_slot", "sensor_host", "reduced", "ble_enabled", "target_c") if key in command}
                 return {"command": pending}
         return {"command": None}
 

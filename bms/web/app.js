@@ -133,7 +133,8 @@ function render() {
           });
           if (!response.ok) throw new Error("Sign-out failed");
           signIn(); } catch (error) { message(error.message); }
-        }, "sign-out"))),
+        }, "sign-out"),
+        portal === "admin" && account.version ? h("small", {class: "portal-version"}, "BMS " + account.version) : null)),
     h("div", {class: "workspace"}, h("header", {}, h("nav", {"aria-label": "Section navigation"}, tabs),
       button("Refresh", () => reload().catch(error => message(error.message)))),
       h("main", {}, h("h1", {}, tab === "Overview" ? section : tab), section === "Local Certificates" ? localCertificatesPage() : portal === "admin" ? adminPage() : userPage()))));
@@ -259,11 +260,51 @@ function adminPage() {
       field("New location or space", select("entity", spaces))], "Move asset", values => mutate("move", values)));
   }
   if (tab === "Assets") {
+    const invitation = h("div", {class: "stack", hidden: true});
+    let invitationTimer, invitationRequest = 0;
+    const clearInvitation = () => {
+      clearTimeout(invitationTimer);
+      invitation.replaceChildren();
+      invitation.hidden = true;
+    };
+    async function pairGateway(assetId) {
+      clearInvitation();
+      const request = ++invitationRequest;
+      try {
+        const pair = await api("admin/gateway-pair-invite", {asset_id: assetId});
+        if (!invitation.isConnected || request !== invitationRequest) return;
+        const name = data.assets.find(asset => asset.id === assetId)?.name || "District heating gateway";
+        invitation.replaceChildren(h("h3", {}, "Pair " + name),
+          h("p", {}, "On the gateway’s USB console, enter PAIR and choose Cloud relay."),
+          field("Cloud exchange URL", input("exchange", "text", {value: pair.exchange_url, readonly: true})),
+          field("Pairing code", input("code", "text", {value: pair.code, readonly: true})),
+          h("p", {}, "The code expires in " + Math.round(pair.expires_in_s / 60) +
+            " minutes. The current token stays active until the gateway commits pairing."),
+          button("Hide invitation", clearInvitation));
+        invitation.hidden = false;
+        invitation.scrollIntoView({block: "nearest"});
+        invitationTimer = setTimeout(clearInvitation, pair.expires_in_s * 1000);
+      } catch (error) { message(error.message); }
+    }
+    const equipmentRows = data.assets.map(asset => {
+      let action = null;
+      if (asset.kind === "district") {
+        action = data.devices.some(device => device.asset_id === asset.id)
+          ? button("Pair gateway", () => pairGateway(asset.id))
+          : button("Register gateway", async () => {
+            try {
+              await mutate("gateway-register", {asset_id: asset.id});
+              message("Gateway registered. Select Pair gateway when ready.");
+            } catch (error) { message(error.message); }
+          });
+      }
+      return [asset.name, data.kinds[asset.kind] || asset.kind, pathFor(asset.entity_id), action];
+    });
     return h("div", {class: "stack"}, panel("Register an asset", form([
       field("Name", input("name")), field("Equipment type", select("kind", Object.entries(data.kinds))),
       field("Location or space", select("entity", spaces))], "Register asset", values => mutate("asset", values))),
-      panel("Registered assets", table(["Asset", "Type", "Location"], data.assets.map(asset =>
-        [asset.name, data.kinds[asset.kind] || asset.kind, pathFor(asset.entity_id)]), "No assets registered.")));
+      panel("Registered assets", table(["Asset", "Type", "Location", "Actions"], equipmentRows,
+        "No assets registered."), invitation));
   }
   if (tab === "District heating") return districtSettings();
   if (tab === "Device tokens") {
@@ -655,47 +696,135 @@ function selected(name, choices, value) {
   return control;
 }
 
+function districtSlotLabel(slot) {
+  return "Slot " + slot.slot + (slot.host ? " · " + (slot.kind === "ble" ? "BLE" : "IP") + " · " + slot.name : " · Empty");
+}
+
+function districtFeedbackStatus(status) {
+  if (!status.online || typeof status.feedback !== "boolean") return null;
+  if (!status.feedback) return "Room feedback disabled.";
+  if (status.source === "outdoor") return "Outdoor compensation selected.";
+  if (status.target_status === "nominal_unavailable") return "Target saved. Waiting for the RVD145 setpoint.";
+  if (status.target_status === "outside_range") return "Target saved. Outside the available PPS adjustment range.";
+  if (status.target_status === "pps_unavailable") return "Target saved. PPS writes are unavailable.";
+  if (!status.room_active) return "Room reading unavailable. Gateway is using outdoor compensation.";
+  return Number.isFinite(status.room_c) ? "Room feedback active · " + degrees(status.room_c) : "Room feedback active.";
+}
+
 function districtSettings() {
   const cards = data.assets.filter(asset => asset.kind === "district").map(asset => {
     const status = data.district[asset.id];
     const pending = status.command?.result === "queued";
+    const slots = status.lan_sensors || [];
+    const canConfigure = status.online && status.configuration_writable && !pending;
     const configure = async settings => {
-      await api("admin/district-settings", {asset: asset.id, revision: status.revision, ...settings});
+      try {
+        await api("admin/district-settings", {asset: asset.id, revision: status.revision, ...settings});
+      } catch (error) {
+        await reload().catch(() => {});
+        throw error;
+      }
       await reload();
       message("Settings queued. Waiting for the gateway.");
     };
+    const run = async settings => {
+      try { await configure(settings); }
+      catch (error) { message(error.message); }
+    };
     const controls = [];
-    if (status.online && !pending && typeof status.ble_enabled === "boolean" && typeof status.reduced === "boolean") {
-      controls.push(form([
-        field("BLE reception", selected("ble", switches, status.ble_enabled)),
-        field("Reduced room setpoint", selected("reduced", switches, status.reduced))
-      ], "Apply gateway settings", values => configure({
-        ble_enabled: values.ble === "true", reduced: values.reduced === "true"
-      })));
+    if (status.online && !pending && typeof status.reduced === "boolean") {
+      controls.push(form([field("Reduced room setpoint", selected("reduced", switches, status.reduced))],
+        "Apply reduced setpoint", values => configure({reduced: values.reduced === "true"})));
     }
+    const ble = status.ble_enabled;
+    let bleControl;
+    if (typeof ble === "boolean" && status.online) {
+      const toggle = button(ble ? "On" : "Off", async () => {
+        toggle.disabled = true;
+        await run({ble_enabled: !ble});
+        if (toggle.isConnected) toggle.disabled = false;
+      }, "power-switch");
+      toggle.disabled = pending;
+      toggle.setAttribute("role", "switch");
+      toggle.setAttribute("aria-label", asset.name + " BLE receiver");
+      toggle.setAttribute("aria-checked", String(ble));
+      bleControl = h("div", {class: "power-control"}, h("strong", {}, "BLE receiver"), toggle);
+    }
+    const feedback = districtFeedbackStatus(status);
     if (status.writable && !pending && typeof status.feedback === "boolean" && !status.reduced) {
       controls.push(form([field("Room feedback", selected("feedback", switches, status.feedback))], "Apply feedback",
         values => configure({feedback: values.feedback === "true"})));
     }
-    if (status.online && !pending && status.source && Number.isInteger(status.stale_s)) {
+    if (canConfigure && status.source && Number.isInteger(status.stale_s)) {
       const sources = [["local", "Gateway probe"], ["indoor", "Indoor display probe"], ["outdoor", "Outdoor only"]];
-      for (const sensor of status.lan_sensors || []) {
-        if (sensor.host) sources.push(["lan" + sensor.slot, "LAN sensor " + sensor.slot]);
+      for (const slot of slots) {
+        if (slot.host) sources.push(["lan" + slot.slot, districtSlotLabel(slot)]);
       }
-      if (!sources.some(([key]) => key === status.source)) sources.push([status.source, "Current external source"]);
+      if (!sources.some(([key]) => key === status.source)) sources.push([status.source, "Current source · " + status.source]);
       controls.push(form([
         field("Room feedback source", selected("source", sources, status.source)),
         field("Stale timeout (seconds)", input("stale", "number", {min: 30, max: 1800, value: status.stale_s}))
       ], "Apply source", values => configure({source: values.source, stale_s: Number(values.stale)})));
     }
-    const names = (status.ble_sensors || []).map(sensor =>
-      form([field(sensor.address, input("name", "text", {maxlength: 48, value: sensor.name}))], "Save name",
-        values => mutate("district-ble-name", {asset: asset.id, address: sensor.address, name: values.name})));
+    const configured = slots.filter(slot => slot.host);
+    const slotTable = table(["Room slot", "Temperature", "Humidity", "Age", "Availability", "Actions"], configured.map(slot => {
+      const active = status.source === "lan" + slot.slot;
+      return [districtSlotLabel(slot) + (active ? " · selected" : ""),
+        Number.isFinite(slot.temperature_c) ? degrees(slot.temperature_c) : "—",
+        Number.isFinite(slot.humidity_pct) ? slot.humidity_pct.toFixed(1) + "%" : "—",
+        Number.isFinite(slot.age_s) ? slot.age_s + " s" : "—",
+        slot.reachable && Number.isFinite(slot.temperature_c) ? "Available" : "Unavailable",
+        canConfigure && !active ? button("Clear slot", () => {
+          if (confirm("Clear " + districtSlotLabel(slot) + "?")) {
+            run({sensor_slot: slot.slot, sensor_host: ""});
+          }
+        }) : "—"];
+    }), "No room sensor slots assigned.");
+    const slotChoices = Array.from({length: 4}, (_, index) => {
+      const number = index + 1;
+      return [number, districtSlotLabel(slots.find(slot => slot.slot === number) || {slot: number})];
+    });
+    const canAssign = canConfigure && Array.isArray(status.lan_sensors);
+    async function assignSensor(slot, host) {
+      const existing = slots.find(item => item.slot === slot);
+      if (existing?.host && existing.host !== host && !confirm("Replace " + districtSlotLabel(existing) + "?")) return;
+      await configure({sensor_slot: slot, sensor_host: host});
+    }
+    const addSensor = canAssign ? form([
+      field("Room slot", select("slot", slotChoices)),
+      field("Private IPv4 or BLE address", input("address", "text", {
+        maxlength: 17, placeholder: "192.168.1.20 or a0:b1:c2:d3:e4:f5", spellcheck: "false",
+        autocapitalize: "none"
+      }))
+    ], "Add room sensor", async values => {
+      const address = values.address.trim().toLowerCase();
+      if (!address) throw new Error("Enter a private IPv4 address or BLE sensor address.");
+      const isBle = /^(?:[0-9a-f]{12}|(?:[0-9a-f]{2}:){5}[0-9a-f]{2})$/.test(address);
+      await assignSensor(Number(values.slot), isBle ? "ble" + address.replaceAll(":", "") : address);
+    }) : null;
+    const discovered = (status.ble_sensors || []).map(sensor => {
+      const id = "ble" + sensor.address.replaceAll(":", "").toLowerCase();
+      return h("section", {},
+        h("p", {}, sensor.name + " · " + sensor.address + " · " + degrees(sensor.temperature_c) +
+          " · " + sensor.humidity_pct.toFixed(1) + "% · " + sensor.age_s + " s"),
+        form([field("Display name", input("name", "text", {maxlength: 48, value: sensor.name}))], "Save name",
+          values => mutate("district-ble-name", {asset: asset.id, address: sensor.address, name: values.name})),
+        canAssign ? form([field("Room slot", select("slot", slotChoices))],
+          "Assign to room slot", values => assignSensor(Number(values.slot), id)) : null);
+    });
     return panel(asset.name, h("p", {class: "muted"}, pathFor(asset.entity_id)),
       h("p", {}, status.online ? "Gateway online" : "Gateway offline"),
-      status.command ? h("p", {}, "Last command · " + status.command.result) : null,
-      ...controls, h("h3", {}, "BLE sensor names"),
-      ...(names.length ? names : [h("p", {class: "muted"}, "No recent BLE advertisements.")]));
+      status.command ? h("p", {role: "status"}, status.command.error || "Last command · " + status.command.result) : null,
+      feedback ? h("p", {}, feedback) : null,
+      ...controls, h("h3", {}, "Room sensor slots"),
+      status.online && !status.configuration_writable ? h("p", {class: "muted"},
+        "Room settings are read-only. Check PPS bus mode, QAA type 0x52, and PPS write access on the gateway.") : null,
+      slotTable, addSensor,
+      h("h3", {}, "Bluetooth Low Energy"),
+      typeof ble === "boolean" ? null : h("p", {class: "muted"}, status.online
+        ? "This gateway does not report BLE reception." : "BLE status unavailable while the gateway is offline."),
+      bleControl, ...discovered,
+      ble === true && !discovered.length ? h("p", {class: "muted"}, "No recent BLE advertisements.") : null);
   });
   return h("div", {class: "stack"}, cards.length ? cards : h("p", {}, "No district heating assets registered."));
 }
@@ -703,10 +832,12 @@ function districtSettings() {
 function temperatureRoller(asset, control, pending) {
   const {nominal_c: nominal, revision, set_c: reported} = asset.status;
   const district = asset.kind === "district";
-  const {min, max, step} = district ? {min: nominal - 3, max: nominal + 3, step: 0.5} : control;
+  const persistent = district && asset.status.target_supported === true;
+  const {min, max, step} = persistent ? {min: 5, max: 38, step: 0.5}
+    : district ? {min: nominal - 3, max: nominal + 3, step: 0.5} : control;
   const values = Array.from({length: Math.round((max - min) / step) + 1}, (_, index) => min + index * step);
   const saved = temperatureDrafts.get(asset.id);
-  const draft = district ? (saved && saved.nominal === nominal && saved.revision === revision ? saved.target : null) : saved;
+  const draft = district ? (saved && (persistent || saved.nominal === nominal) && saved.revision === revision ? saved.target : null) : saved;
   let current = values.find(value => Math.abs(value - (draft ?? reported ?? Infinity)) < 1e-6) ?? null;
   let applying = false;
   const roller = h("div", {class: "temperature-roller", role: "group", "aria-label": "Target temperature in Celsius"});
@@ -715,7 +846,8 @@ function temperatureRoller(asset, control, pending) {
   const apply = button("Apply temperature", async () => {
     applying = true;
     apply.disabled = true;
-    const value = district ? {target_c: current, nominal_c: nominal, revision} : current;
+    const value = persistent ? {target_c: current, revision}
+      : district ? {target_c: current, nominal_c: nominal, revision} : current;
     try { await sendEquipmentCommand(asset, control.key, value); }
     catch (error) { message(error.message); }
     finally { applying = false; mark(current); }
@@ -805,6 +937,8 @@ function equipment(asset) {
     h("p", {class: asset.status.online ? "online" : "muted"}, asset.status.online ? "Online" : "Offline"),
     ...readings.map(widget => h("p", {}, widget.label + " · " + asset.status[widget.metric].toFixed(widget.decimals) + " " + widget.unit)),
     asset.status.reduced ? h("p", {}, "Reduced room setpoint enabled.") : null,
+    asset.kind === "district" && districtFeedbackStatus(asset.status) ?
+      h("p", {}, districtFeedbackStatus(asset.status)) : null,
     asset.status.command ? h("p", {}, "Last command · " + asset.status.command.result) : null,
     ...controls,
     asset.status.ble_sensors?.length ? h("section", {}, h("h3", {}, "BLE sensors"),
@@ -854,7 +988,21 @@ function userPage() {
 })();
 
 setInterval(async () => {
-  if (!account || portal !== "user" || document.hidden || layoutSaving) return;
+  if (!account || document.hidden || layoutSaving) return;
+  if (portal === "admin" && tab === "District heating") {
+    if (document.activeElement?.closest("main form")) return;
+    const previous = data;
+    try {
+      const next = await api("data");
+      if (account && tab === "District heating" && data === previous && !document.activeElement?.closest("main form") &&
+          JSON.stringify(next.district) !== JSON.stringify(previous.district)) {
+        data = next;
+        render();
+      }
+    } catch (error) { message(error.message); }
+    return;
+  }
+  if (portal !== "user") return;
   const page = section;
   const currentTab = tab;
   const equipmentPage = page === "Equipment";
@@ -867,12 +1015,16 @@ setInterval(async () => {
     const next = await api("data");
     if (!account || section !== page || tab !== currentTab || layoutSaving) return;
     if (equipmentPage && JSON.stringify(next.assets) === JSON.stringify(data.assets)) return;
-    const scroll = new Map([...main.querySelectorAll("[data-widget]")].map(card =>
-      [card.dataset.widget, card.querySelector(".widget-content").scrollTop]));
+    const scroll = new Map();
+    for (const card of main.querySelectorAll("[data-widget]")) {
+      const content = card.querySelector(".widget-content");
+      if (content) scroll.set(card.dataset.widget, content.scrollTop);
+    }
     data = next;
     main.replaceChildren(h("h1", {}, tab === "Overview" ? section : tab), userPage());
     for (const card of main.querySelectorAll("[data-widget]")) {
-      card.querySelector(".widget-content").scrollTop = scroll.get(card.dataset.widget) || 0;
+      const content = card.querySelector(".widget-content");
+      if (content) content.scrollTop = scroll.get(card.dataset.widget) ?? 0;
     }
   } catch (error) { message(error.message); }
 }, 5000);

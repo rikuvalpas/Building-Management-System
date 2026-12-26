@@ -14,6 +14,7 @@ aside nav{display:grid;gap:5px}
 nav button,aside nav a,.sign-out{background:transparent;border:0;color:inherit;text-align:left;padding:9px 12px;border-radius:8px}
 aside nav a{text-decoration:none}
 aside nav button.active,aside nav button:hover,aside nav a[aria-current=page],aside nav a:hover{background:#234572}
+.portal-version{color:#b6c9df;font-size:.75rem}
 .account{display:grid;justify-items:start;gap:10px;margin-top:auto;overflow-wrap:anywhere;padding:0 12px;font-size:.85rem}
 .sign-out{display:block;padding-left:0;color:#c9d9ec}
 header{display:flex;align-items:center;justify-content:space-between;gap:12px;background:white;border-bottom:1px solid var(--line);padding:12px clamp(16px,4vw,52px)}

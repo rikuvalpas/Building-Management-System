@@ -6,7 +6,7 @@ from pathlib import Path, PurePosixPath
 import tarfile
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = "0.6.2"
+VERSION = (ROOT / "bms" / "VERSION.txt").read_text().strip()
 CORE = "bms-server"
 SHARE = "usr/share/bms/"
 
@@ -92,9 +92,9 @@ if [ -d /run/systemd/system ]; then
 fi"""),
             })
     for module, title in (("district", "District heating equipment adapter"), ("panasonic", "Panasonic CZ25 equipment adapter")):
-        package("bms-" + module, title, f"{CORE} (>= {VERSION}), {CORE} (<< 0.7)",
+        package("bms-" + module, title, f"{CORE} (>= {VERSION}), {CORE} (<< 1.0)",
                 stage(ROOT / "modules" / module, SHARE + "modules/" + module + "/"))
-    package("bms-widget-energy", "Electricity consumption and price widgets", f"{CORE} (>= {VERSION}), {CORE} (<< 0.7)",
+    package("bms-widget-energy", "Electricity consumption and price widgets", f"{CORE} (>= {VERSION}), {CORE} (<< 1.0)",
             {SHARE + "widget-modules/energy.json": ((ROOT / "modules/energy/widgets.json").read_bytes(), 0o644)})
 
 

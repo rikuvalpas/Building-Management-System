@@ -160,6 +160,9 @@ class CertificatePortal:
                 check(not pki.one("SELECT 1 FROM lan_ca WHERE site=? AND state='active'", site),
                       409, "active_ca_exists", "Retire the previous active CA before promoting this one.")
             else:
+                check(not pki.one("""SELECT 1 FROM lan_rollover WHERE (old_ca=? OR new_ca=?)
+                                     AND state IN ('distributing','authorized','verifying')""", ca["id"], ca["id"]),
+                      409, "ca_in_use", "Finish the CA rollout before retiring this issuer.")
                 check(not pki.one("SELECT 1 FROM lan_assignment WHERE ca=?", ca["id"]) and
                       not pki.one("SELECT 1 FROM lan_request WHERE ca=? AND state='installed' AND expires>?",
                                   ca["id"], utc(now)), 409, "ca_in_use",
@@ -181,7 +184,16 @@ class CertificatePortal:
             else:
                 assignment = pki.assignment(gateway, asset["id"], site)
                 check(assignment, 404, "assignment_missing", "Assign this gateway first.")
-                if action == "approve":
+                rollout = state.ca_rollover.describe(gateway)
+                in_progress = rollout and rollout["state"] in ("distributing", "authorized", "verifying")
+                if action == "rollover-start":
+                    check(isinstance(body.get("ca"), str), 400, "issuer_invalid", "Select the replacement CA.")
+                    state.ca_rollover.start(assignment, body["ca"], body.get("panels"), body["id"], now, actor)
+                elif action == "rollover-cancel":
+                    state.ca_rollover.change(assignment, "cancel", now, actor)
+                elif action in ("rename", "switch", "offline", "confirm-usb", "retire-leaf") and in_progress:
+                    raise PkiError(409, "rollout_in_progress", "Finish or cancel the automatic CA rollout first.")
+                elif action == "approve":
                     check(type(body.get("enabled")) is bool, 400, "approval_invalid", "Choose an enrollment state.")
                     pki.approve(assignment, body["enabled"], now, actor)
                 elif action == "rename":
@@ -220,8 +232,11 @@ class CertificatePortal:
         check(asset and asset["kind"] == "district" and state.asset_site(asset) == site,
               403, "site_forbidden", "Select a district heating asset at this location.")
         hostname, rotate = body.get("hostname"), body.get("replace_token", False)
-        check(isinstance(hostname, str) and type(rotate) is bool, 400, "assignment_invalid",
-              "Enter the exact LAN DNS name and choose whether to replace the token.")
+        invitation = body.get("use_invitation", False)
+        check(isinstance(hostname, str) and type(rotate) is bool and type(invitation) is bool and not (invitation and rotate),
+              400, "assignment_invalid", "Enter the LAN DNS name and choose one pairing method.")
+        if invitation:
+            check(user["admin"], 403, "token_forbidden", "Ask an administrator to open a pairing invitation.")
         try:
             _dns_name(hostname)
         except ValueError as exc:
@@ -245,7 +260,9 @@ class CertificatePortal:
         check(issuer and issuer["state"] == "active" and issuer["expires"] > utc(now),
               409, "advanced_required", "Review the assigned CA in advanced settings.")
         credential = None
-        if not device or not device["token"] or rotate:
+        if invitation:
+            device_id = state.device_pairing.register(asset["id"])
+        elif not device or not device["token"] or rotate:
             check(user["admin"], 403, "token_forbidden", "Ask an administrator to issue a gateway token.")
             credential = state.admin_change("issue", {"asset": asset["id"]}, user)
             pki.audit(now, user["id"], site, "issue_gateway_token", credential["device"])
@@ -259,6 +276,8 @@ class CertificatePortal:
             assignment = pki.assignment(device_id, asset["id"], site)
         if not assignment["approved"]:
             pki.approve(assignment, True, now, user["id"])
+        if invitation:
+            return {"hostname": hostname, **state.device_pairing.invite(asset["id"], self.access.origins["user"], now.timestamp())}
         return {"hostname": hostname, "exchange_url": self.access.origins["user"] + "/device/exchange",
                 "token": credential["token"] if credential else None}
 
@@ -287,7 +306,8 @@ class CertificatePortal:
                     remaining = datetime.fromisoformat(record["expires"].replace("Z", "+00:00")) - now
                     record["expiry"] = ("expired" if remaining.total_seconds() <= 0 else "urgent" if remaining <= timedelta(days=7)
                                         else "warning" if remaining <= timedelta(days=30) else "valid")
-            gateways.append({**dict(assignment), "last_seen": last_seen, "requests": requests})
+            gateways.append({**dict(assignment), "last_seen": last_seen, "requests": requests,
+                             "automatic_rollover": state.ca_rollover.describe(device["id"])})
         authorities, audit, operators = [], [], []
         for site in locations:
             authorities += state.rows("""SELECT id,site,generation,pem,fingerprint,starts,expires,state FROM lan_ca

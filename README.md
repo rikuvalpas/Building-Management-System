@@ -7,8 +7,8 @@ One Python service and SQLite database serve two HTTPS hostnames. Users sign in 
 Build the four architecture-independent packages with `python3 packaging/build.py`, or use the packages in `dist/`.
 
 ```sh
-sudo apt install ./dist/bms-server_0.6.2_all.deb ./dist/bms-district_0.6.2_all.deb \
-  ./dist/bms-panasonic_0.6.2_all.deb ./dist/bms-widget-energy_0.6.2_all.deb
+sudo apt install ./dist/bms-server_0.9.1_all.deb ./dist/bms-district_0.9.1_all.deb \
+  ./dist/bms-panasonic_0.9.1_all.deb ./dist/bms-widget-energy_0.9.1_all.deb
 sudo install -d -m 0755 /etc/bms
 sudo install -m 0644 /usr/share/bms/examples/server.env /etc/bms/server.env
 sudoedit /etc/bms/server.env
@@ -88,8 +88,8 @@ Version 0.2.0 upgrades an empty 0.1.x account database in place and keeps existi
 
 Install the relevant equipment package, then restart `bms` to load it. In **Equipment → Device tokens**, issue a token and copy it to the controller's pairing settings. Select **View token** to reveal an active token issued or imported by 0.5.2. BMS uses a hash to authenticate the device and encrypts a separate copy for administrator viewing. Older hash-only tokens remain valid. Issue a replacement and re-pair the device if you need a viewable token.
 
-- **District heating** uses the user hostname and `/device/exchange`. The adapter supports RVD125 protocol 2 and protocol 3, including the v3 pairing probe and resync. The building controller continues to operate locally through the BSB-LAN gateway. The user site shows the room target in °C and offers a temperature roller with half-degree adjustments within ±3 °C of the Siemens comfort temperature. Reduced mode disables normal target changes. Recent BTHome BLE readings include temperature, humidity, and sample age. Under **Equipment → District heating**, administrators can enable BLE reception, name sensors per asset, and change the gateway’s room feedback settings. BLE readings are for monitoring. The gateway must already support pairing or be configured with the URL and token in its firmware.
-- **Panasonic** uses the same URL and accepts the existing pairing probe, full and incremental reports, and firmware command acknowledgments. The user site has a power switch and a horizontal target-temperature roller in 0.5 °C increments. Choose a temperature and select **Apply temperature**. Power uses the state reported by the controller, and controls pause while a command awaits confirmation. The original standalone portal's market and sensor configuration editors are outside this release.
+- **District heating** uses the user hostname and `/device/exchange`. The adapter supports RVD125 protocol 2 and protocol 3, including the v3 pairing probe and resync. The building controller continues to operate locally through the BSB-LAN gateway. The user site shows the room target in °C and offers a temperature roller with half-degree adjustments within ±3 °C of the Siemens comfort temperature. Reduced mode disables normal target changes. Recent BTHome BLE readings include temperature, humidity, and sample age. Under **Equipment → District heating**, administrators can turn BLE reception on or off independently of the reduced room setpoint, name sensors per asset, and change the gateway’s room feedback settings. BLE readings are for monitoring. The gateway must already support pairing or be configured with the URL and token in its firmware.
+- **Panasonic** uses the same URL and accepts the existing pairing probe, full and incremental reports, and firmware command acknowledgments. The user site has a power switch and a horizontal target-temperature roller in 0.5 °C increments. Choose a temperature and select **Apply temperature**. The **Room temperature** widget uses the selected external room sensor when it reports a value, including slot 1, and falls back to the controller’s room reading when the sensor is unavailable. Power uses the state reported by the controller, and controls pause while a command awaits confirmation. The original standalone portal's market and sensor configuration editors are outside this release.
 - **Sensors and meters** use the same URL and bearer token with a flat JSON object. Supported fields are `room_c`, `outside_c`, `energy_kwh`, and `price_per_kwh`. A report replaces the previous sample. Choose a consistent currency and interval for the supplying integration. Energy widgets display supplied readings and prices.
 
 An asset has one credentialed cloud endpoint. The server routes each request using the credential's registered asset. Moving an asset between spaces preserves the endpoint and credential. Controller state, in-flight commands, and report baselines are held in memory. Devices resynchronize after service restarts. Account data, tokens, permissions, widget layouts, last sensor samples, and queued-command audit entries are stored in SQLite.
@@ -100,9 +100,25 @@ Open **Scheduling**, then choose an assigned Panasonic heat pump. Select **Weekl
 
 Open **Alerts** to configure temperature rules for each Panasonic heat pump. Default low and high limits are 10/23 °C for heating, 18/28 °C for cooling, and 5/30 °C for other modes, including dry, fan, off and offline. Select the inlet, configured controller LAN sensors, or room temperature sensor assets you can access. The rule needs an available reading outside the threshold for one minute. BMS displays active alerts and sends email to verified addresses when SMTP is configured. Alert preferences are saved separately for each user and heat pump.
 
+## Pair a v1.11.0 district heating gateway
+
+In **Admin → Equipment → Assets**, select **Register gateway** if the district heating asset has no gateway row. Select **Pair gateway** to open a five-minute invitation. In the gateway’s USB console at 115200 baud, enter **PAIR → Cloud relay** and provide the HTTPS exchange URL and the code shown in BMS. Disable serial command echo before entering the code.
+
+A replacement invitation invalidates the previous invitation for the same asset. The old device token remains active until the new gateway commits pairing. Use **STATUS** on the gateway to verify the pairing, then check for a fresh report in BMS. If the HTTPS request is interrupted, the gateway can retry with its staged credential. After pairing, follow **Local Certificates** for LAN HTTPS. Continue using the microSD workflow for the Indoor GUI.
+
+The device-facing reverse proxy must forward `/device/pair` on the BMS user HTTPS origin and overwrite incoming `X-BMS-Client` with the connection’s source IP. The bundled Caddy example already overwrites it. If your configuration routes device paths individually, add `/device/pair` there.
+
+## Configure district heating BLE room sensors
+
+In **Admin → Equipment → District heating**, turn on **BLE receiver**. The switch shows the setting confirmed by the gateway. Save a display name under a recent advertisement, then use **Assign to room slot** to configure one of the gateway’s four shared BLE and IP slots. To use the reading for control, select the slot under **Room feedback source** and enable **Room feedback**. Naming a sensor, assigning its slot, and selecting the source are separate actions.
+
+Under **Room sensor slots**, use **Add room sensor** to enter a private IPv4 address or a BLE address directly. This also lets you configure a BLE sensor before it appears in discovery.
+
+BLE room slots require the v1.12.1 gateway build with BLE room slot support or later. The initial v1.12.1 scanner build needs an update. A configured slot remains listed when its reading becomes unavailable. The gateway controls staleness and outdoor fallback.
+
 ## District heating LAN certificates
 
-BMS 0.6.2 manages gateway LAN certificates separately from the public web server certificate. Follow the [Local Certificates guide](docs/LOCAL_CERTIFICATES.md) to set up certificate administration, enroll gateways, and commission Indoor GUI units.
+BMS 0.9.1 manages gateway LAN certificates separately from the public web server certificate. Follow the [Local Certificates guide](docs/LOCAL_CERTIFICATES.md) to set up certificate administration, enroll gateways, and commission Indoor GUI units.
 
 ## Install dashboard widgets
 

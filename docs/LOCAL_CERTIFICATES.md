@@ -1,6 +1,6 @@
 # District heating LAN certificates
 
-BMS 0.6.2 supports the RVD125 `rvd125-local-pki-v1` profile. The certificate secures the Olimex gateway’s local HTTPS listener. Caddy continues to handle the public BMS certificate. The installed local firmware must support this profile. Legacy heating and cloud check-in continue with their existing certificates and protocols.
+BMS 0.9.1 supports the RVD125 `rvd125-local-pki-v1` profile. The certificate secures the Olimex gateway’s local HTTPS listener. Caddy continues to handle the public BMS certificate. The installed local firmware must support this profile. Legacy heating and cloud check-in continue with their existing certificates and protocols.
 
 ## Enable certificate administration
 
@@ -14,9 +14,15 @@ A global administrator can create CAs and delegate certificate administration fo
 
 The certificate site is the BMS **Location** containing the district heating asset. Prepare the gateway’s existing device credential under **Equipment → Device tokens** and arrange LAN DNS for the exact lowercase hostname. The default local port is 8443.
 
+## v1.11.0 gateway pairing and certificates
+
+Open **Local Certificates → Set up a gateway**, select the asset and enter its LAN DNS name. Leave **Use a pairing code** selected. BMS prepares the site CA, approves certificate enrollment, and opens an invitation without issuing a manual token. In the gateway’s USB console, enter **PAIR → Cloud relay** and supply the displayed HTTPS URL and five-minute code. The gateway generates its own cloud token and can then enroll for its LAN HTTPS certificate when supported by the installed firmware.
+
+The Indoor GUI still imports its LAN trust and token from microSD. The code-based LAN pairing protocol depends on matching gateway and Indoor GUI firmware and is outside this release.
+
 ## Guided gateway and Indoor GUI setup
 
-1. In **Local Certificates → Set up a gateway**, select the district heating asset and enter its exact LAN DNS name. **Prepare gateway** creates the location’s first CA when needed, reuses its active CA thereafter, and approves enrollment. An active token is kept unless you explicitly request a replacement.
+1. In **Local Certificates → Set up a gateway**, clear **Use a pairing code**, then select the district heating asset and enter its exact LAN DNS name. **Prepare gateway** creates the location’s first CA when needed, reuses its active CA thereafter, and approves enrollment. An active token is kept unless you explicitly request a replacement.
 2. Download the USB setup tool. On the Mac, close Serial Monitor and run the command shown in BMS. If you already have the commissioning Python environment, use it. For a new environment, install `pyserial` first. Example for the simulator:
 
    ```sh
@@ -62,3 +68,56 @@ The import is audited under the local operator identity and encrypts the signing
 ## Release verification
 
 Server tests cover authority creation, scoped approval, proof of possession, online issuance, retries, acknowledgements, USB-issued rollover and rejected requests. Verify the full workflow with the actual gateway and Indoor GUI boards before production deployment, including reboots, offline SD import and rollback. Device firmware and commissioning tools are maintained in the district heating project.
+
+## Automatic trust rollover profile for firmware integration
+
+BMS can coordinate a rollover without new pairing credentials using
+`rvd125-ca-rollover-v1`. This profile requires gateway and Indoor GUI firmware
+that implements the following contract. Existing firmware continues to use the
+USB and microSD rollover procedure.
+
+1. Stage a replacement CA in **Advanced certificates and CA rollover**. Start an
+   **Automatic CA rollover** and list every paired Indoor GUI by the 12-character ID shown under
+   **System Settings → Pair BSB-LAN Gateway**. BMS treats this as the complete required panel list. A panel that
+   misses the rollout keeps the gateway on its old issuer during distribution.
+2. The paired gateway recognizes `local_pki.rollover_profile` in the authenticated
+   protocol-3 probe and uses the same bearer and `/device/local-pki` endpoint.
+   POST `{"profile":"rvd125-ca-rollover-v1","operation":"status"}`. BMS returns
+   `state`, `rollout_id`, the signed JSON string `manifest`, and `signature` in
+   standard Base64. Decode the signature as ASN.1 DER ECDSA and verify it over
+   the exact UTF-8 bytes of the manifest string with SHA-256 and the currently
+   pinned CA public key. Verify the hostname, gateway assignment, old CA
+   fingerprint, new CA fingerprint, generation format and expiry before staging
+   any material. The active issuer and gateway assignment bind each rollout.
+3. Deliver the signed manifest over the existing authenticated LAN connection.
+   Panel firmware must verify it independently with the currently trusted CA
+   and persist old and new CA trust atomically before acknowledging. The
+   gateway forwards each durable acknowledgement to BMS as
+   `{"profile":"rvd125-ca-rollover-v1","operation":"panel-ready","rollout_id":"…","panel_id":"…","ca_sha256":"…"}`.
+   The gateway accepts confirmations over the paired LAN bearer and BMS checks
+   that each panel ID is on the required list. Panels that share a LAN bearer
+   have equal authorization. Repeated confirmations are safe.
+4. BMS changes from `distributing` to `authorized` after all listed panels
+   confirm. Use the existing CSR and activation response shapes, replacing the
+   request profile with `rvd125-ca-rollover-v1` and adding `rollout_id` to
+   `enroll` and `ack` requests. The issued certificate response retains the
+   existing certificate profile. Generate or reuse a staged key using the
+   existing recoverable key workflow. Verify the downloaded issuer against the
+   signed manifest. Retain the existing local bearer and do not overwrite the
+   working identity until the new listener is verified. On failure, keep the
+   old identity and report a failed acknowledgement. A lost reply is retried
+   with the same request ID.
+5. Confirm installation with the active leaf fingerprint. BMS moves to
+   `verifying`. Each panel must then verify the new HTTPS chain and the
+   normal local protocol using its existing bearer. Forward the successful
+   check as `panel-connected`, with the same fields as `panel-ready`. BMS
+   only permits old CA retirement after every listed panel confirms the new
+   connection. Each panel removes the old issuer from its active trust after
+   proving the new chain and saving the replacement trust.
+
+Verify the firmware on the actual hardware before deployment. Exercise an offline
+panel, interruption between trust save and acknowledgement, failure to start
+the new listener, and loss of the final acknowledgement. Begin rollover while
+the current issuer and gateway certificate still validate. A device that loses
+all trust material or remains offline through the whole transition needs a
+recovery path.
