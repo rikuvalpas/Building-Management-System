@@ -1,6 +1,6 @@
 # District heating LAN certificates
 
-BMS 0.9.1 supports the RVD125 `rvd125-local-pki-v1` profile. The certificate secures the Olimex gateway’s local HTTPS listener. Caddy continues to handle the public BMS certificate. The installed local firmware must support this profile. Legacy heating and cloud check-in continue with their existing certificates and protocols.
+BMS 0.9.2 supports the RVD125 `rvd125-local-pki-v1` profile. The certificate secures the Olimex gateway’s local HTTPS listener. Caddy continues to handle the public BMS certificate. The installed local firmware must support this profile. Legacy heating and cloud check-in continue with their existing certificates and protocols.
 
 ## Enable certificate administration
 

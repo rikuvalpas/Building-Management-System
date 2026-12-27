@@ -7,8 +7,8 @@ One Python service and SQLite database serve two HTTPS hostnames. Users sign in 
 Build the four architecture-independent packages with `python3 packaging/build.py`, or use the packages in `dist/`.
 
 ```sh
-sudo apt install ./dist/bms-server_0.9.1_all.deb ./dist/bms-district_0.9.1_all.deb \
-  ./dist/bms-panasonic_0.9.1_all.deb ./dist/bms-widget-energy_0.9.1_all.deb
+sudo apt install ./dist/bms-server_0.9.2_all.deb ./dist/bms-district_0.9.2_all.deb \
+  ./dist/bms-panasonic_0.9.2_all.deb ./dist/bms-widget-energy_0.9.2_all.deb
 sudo install -d -m 0755 /etc/bms
 sudo install -m 0644 /usr/share/bms/examples/server.env /etc/bms/server.env
 sudoedit /etc/bms/server.env
@@ -118,7 +118,9 @@ BLE room slots require the v1.12.1 gateway build with BLE room slot support or l
 
 ## District heating LAN certificates
 
-BMS 0.9.1 manages gateway LAN certificates separately from the public web server certificate. Follow the [Local Certificates guide](docs/LOCAL_CERTIFICATES.md) to set up certificate administration, enroll gateways, and commission Indoor GUI units.
+BMS 0.9.2 uses the Panasonic controller’s Main Display Room temperature selection for the room-temperature dashboard widget. Select an external sensor on the controller. In Panasonic Scheduling, choose external sensors before enabling a minimum temperature. Update BMS before flashing controller firmware v1.9.8.
+
+BMS 0.9.2 manages gateway LAN certificates separately from the public web server certificate. Follow the [Local Certificates guide](docs/LOCAL_CERTIFICATES.md) to set up certificate administration, enroll gateways, and commission Indoor GUI units.
 
 ## Install dashboard widgets
 

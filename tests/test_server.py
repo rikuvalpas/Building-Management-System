@@ -235,7 +235,9 @@ class ServerTest(unittest.TestCase):
         report["room_sensor_config"].update(reference=2, revision=2)
         verify(2, 18.5)
         report["room_sensors"][1].update(id="", temperature_c=None, humidity_pct=None)
-        verify(3, 20)
+        verify(3, None)
+        report["room_sensor_config"].update(reference=0, revision=3)
+        verify(4, None)
 
     def test_device_confirmed_panasonic_schedule_and_cache(self):
         ids = self.setup_assets()
@@ -255,11 +257,17 @@ class ServerTest(unittest.TestCase):
         report = {"boot_id": "0000000000000001", "sequence": 1, "change_mask": 7,
                   "state": [65, 42, 0, 0, 0, 0], "writable": True, "room_c": 20,
                   "clock_delay_s": 0, "clock_overdue": False,
+                  "room_sensor_config": {"hosts": ["192.168.1.21", "", "", ""], "reference": 1,
+                                         "revision": 1, "names": ["Room", "", "", ""]},
+                  "room_sensors": [{"slot": 1, "id": "a" * 12, "temperature_c": 22.5, "humidity_pct": 45}],
                   "schedule": {"settings": original, "revision": revision, "desired": None, "minimum_active": False}}
         self.assertEqual(self.exchange(token, report), (200, {"change_mask": 0}))
         proposal = {**original, "mode": "timer", "start": "22:00", "stop": "06:00",
-                    "weekdays": [0, 2], "minimum_c": 8.5}
+                    "weekdays": [0, 2], "minimum_c": 8.5, "minimum_sensors": ["lan1"]}
         self.assertEqual(self.request("user", path, {"revision": "0" * 32, "settings": proposal}, cookie=cookie)[0], 409)
+        missing_source = {**proposal, "minimum_sensors": []}
+        self.assertEqual(self.request("user", path, {"revision": revision, "settings": missing_source},
+                                      cookie=cookie)[0], 400)
         status, queued, _ = self.request("user", path, {"revision": revision, "settings": proposal}, cookie=cookie)
         self.assertEqual(status, 202, queued)
         next_poll = {"boot_id": report["boot_id"], "sequence": 2, "change_mask": 0}

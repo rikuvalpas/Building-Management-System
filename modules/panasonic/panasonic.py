@@ -536,7 +536,7 @@ class Relay:
         config = self.room_sensor_status(now)["draft_config"]
         if (type(reference) is not int or not 0 <= reference <= ROOM_SENSOR_COUNT
                 or (reference and not config["hosts"][reference - 1])):
-            return 400, {"error": "Choose the indoor unit inlet or a configured sensor."}
+            return 400, {"error": "Choose a configured sensor or None."}
         drafts = {key: {field: value for field, value in draft.items() if field != "reference"}
                   for key, draft in self.room_sensor_drafts.items() if key != "reference"}
         drafts["reference"] = {"reference": reference}
@@ -566,7 +566,7 @@ class Relay:
         try:
             proposal = room_sensor_config(body)
         except ValueError:
-            return 400, {"error": "Use distinct addresses and select an indoor inlet or a configured sensor."}
+            return 400, {"error": "Use distinct addresses and choose a configured sensor or None."}
         if not status["editable"]:
             return 409, {"error": "An online ESP32 running compatible firmware is required."}
         if status["update"] and status["update"]["result"] in ("queued", "delivered"):
@@ -605,11 +605,13 @@ class Relay:
             return 409, {"error": "Update the ESP32 firmware to use the price threshold."}
         chosen = proposal.get("minimum_sensors", [INDOOR_SENSOR])
         if "minimum_sensors" not in current:
-            if chosen != [INDOOR_SENSOR]:
+            if chosen and chosen != [INDOOR_SENSOR]:
                 return 409, {"error": "Update the ESP32 firmware to use external temperature sensors."}
             proposal.pop("minimum_sensors", None)
         else:
-            known = set(current["minimum_sensors"]) | set(self.sensor_catalog()) | {INDOOR_SENSOR}
+            if proposal["minimum_c"] is not None and not chosen:
+                raise ValueError("Select a minimum-temperature sensor or disable the minimum.")
+            known = set(current["minimum_sensors"]) | set(self.sensor_catalog())
             if any(sensor not in known for sensor in chosen):
                 raise ValueError("Choose temperature sensors from the available list.")
         if self.schedule_change and self.schedule_change["result"] in ("queued", "delivered"):
@@ -637,7 +639,7 @@ class Relay:
                 if live else {"settings": cached.get("settings"), "revision": cached.get("revision"),
                               "desired": None, "minimum_active": None})
         if view["settings"] is None:
-            view["defaults"] = {**DEFAULT, "minimum_sensors": [INDOOR_SENSOR]}
+            view["defaults"] = {**DEFAULT, "minimum_sensors": []}
         change = self.schedule_change
         labels = cached.get("sensor_labels", {})
         catalog = self.sensor_catalog(self.online(now))

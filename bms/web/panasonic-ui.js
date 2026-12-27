@@ -131,9 +131,10 @@ function scheduleEditor(assetId) {
       settings.weekdays, "day");
     const timezone = select("timezone", view.timezones.map(zone => [zone, zone]));
     timezone.value = settings.timezone || view.timezone;
-    const choices = new Map([["indoor", "Indoor unit inlet"],
-      ...(view.sensors || []).map(sensor => [sensor.id, sensor.name])]);
-    for (const id of settings.minimum_sensors || []) {
+    const choices = new Map((view.sensors || []).filter(sensor => sensor.id !== "indoor")
+      .map(sensor => [sensor.id, sensor.name]));
+    const selectedSensors = (settings.minimum_sensors || []).filter(id => id !== "indoor");
+    for (const id of selectedSensors) {
       if (!choices.has(id)) choices.set(id, (view.sensor_labels[id] || "Saved sensor") + " (unavailable)");
     }
     const number = (name, value, min, max, step, required = true) =>
@@ -149,8 +150,8 @@ function scheduleEditor(assetId) {
       h("p", {class: "muted"}, "The ESP32 chooses the cheapest intervals in its configured electricity market."));
     const minimum = h("fieldset", {class: "feature-fieldset"}, h("legend", {}, "Minimum room temperature"),
       field("Minimum (°C)", number("minimum_c", settings.minimum_c, 4, 29, 0.5, false)),
-      settings.minimum_sensors ? checkboxGroup("Temperature sources", [...choices], settings.minimum_sensors, "sensor")
-        : h("p", {class: "muted"}, "Uses the indoor unit inlet."),
+      settings.minimum_sensors ? checkboxGroup("Temperature sources", [...choices], selectedSensors, "sensor")
+        : h("p", {class: "muted"}, "Connect an ESP32 with external temperature sensor support."),
       h("p", {class: "muted"}, "Leave blank to disable. If a selected reading falls below this limit, the ESP32 prioritizes heating."));
     const priceOverride = Object.hasOwn(settings, "price_limit")
       ? h("fieldset", {class: "feature-fieldset"}, h("legend", {}, "Electricity price override"),

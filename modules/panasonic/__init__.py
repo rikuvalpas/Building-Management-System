@@ -44,7 +44,7 @@ class Adapter:
         power = (state["state"][0] & 15) != 0 if state["state"] else None
         room = next((sensor["temperature_c"] for sensor in state["room_sensors"]
                      if sensor["slot"] == state["room_reference"] and sensor["temperature_c"] is not None),
-                    state["room_c"])
+                    None)
         return {**state, "room_c": room, "set_c": target / 2 if target else None, "power_on": power}
 
     def schedule_status(self, now):

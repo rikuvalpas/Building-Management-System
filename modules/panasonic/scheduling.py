@@ -67,10 +67,10 @@ def validate_settings(obj):
         result["price_limit"] = price
     if "minimum_sensors" in obj:
         sensors = obj["minimum_sensors"]
-        if (not isinstance(sensors, list) or not 1 <= len(sensors) <= 8
+        if (not isinstance(sensors, list) or len(sensors) > 8
                 or any(not isinstance(sensor, str) or
                        (sensor != INDOOR_SENSOR and not re.fullmatch(r"(?:[0-9a-f]{16}|lan[1-4])", sensor))
                        for sensor in sensors) or len(set(sensors)) != len(sensors)):
-            raise ValueError("Select one to eight distinct temperature sensors.")
+            raise ValueError("Select up to eight distinct temperature sensors.")
         result["minimum_sensors"] = sorted(sensors)
     return result
