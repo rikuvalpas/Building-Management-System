@@ -299,7 +299,12 @@ class ServerTest(unittest.TestCase):
         other_cookie = self.login("user", "other")
         initial = self.request("user", path, cookie=cookie)[1]
         source = "asset:" + ids["sensor"]
-        self.assertIn(source, {sensor["id"] for sensor in initial["sensors"]})
+        sensor_ids = {sensor["id"] for sensor in initial["sensors"]}
+        self.assertIn(source, sensor_ids)
+        self.assertNotIn("indoor", sensor_ids)
+        self.assertEqual(initial["settings"]["sensors"], [])
+        self.assertEqual(self.request("user", path, {**initial["settings"], "temperature": True,
+                                                     "sensors": ["indoor"]}, cookie=cookie)[0], 400)
         self.assertNotIn(source, {sensor["id"] for sensor in self.request("user", path, cookie=other_cookie)[1]["sensors"]})
         preferences = {**initial["settings"], "temperature": True, "sensors": [source]}
         self.assertEqual(self.request("user", path, preferences, cookie=other_cookie)[0], 400)

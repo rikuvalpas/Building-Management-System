@@ -7,8 +7,8 @@ One Python service and SQLite database serve two HTTPS hostnames. Users sign in 
 Build the four architecture-independent packages with `python3 packaging/build.py`, or use the packages in `dist/`.
 
 ```sh
-sudo apt install ./dist/bms-server_0.9.2_all.deb ./dist/bms-district_0.9.2_all.deb \
-  ./dist/bms-panasonic_0.9.2_all.deb ./dist/bms-widget-energy_0.9.2_all.deb
+sudo apt install ./dist/bms-server_0.9.3_all.deb ./dist/bms-district_0.9.3_all.deb \
+  ./dist/bms-panasonic_0.9.3_all.deb ./dist/bms-widget-energy_0.9.3_all.deb
 sudo install -d -m 0755 /etc/bms
 sudo install -m 0644 /usr/share/bms/examples/server.env /etc/bms/server.env
 sudoedit /etc/bms/server.env

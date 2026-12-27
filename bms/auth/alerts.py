@@ -14,7 +14,7 @@ INDOOR_NAME = "Heat pump inlet"
 DELAY = 60
 
 
-def validate(body, known_sensors):
+def validate(body, known_sensors, *, allow_empty=False):
     settings = {key: body.get(key) for key in DEFAULTS}
     for key in SWITCHES:
         if type(settings[key]) is not bool:
@@ -24,7 +24,7 @@ def validate(body, known_sensors):
         if any(type(value) is not int or not -40 <= value <= 60 for value in (low, high)) or low >= high:
             raise ValueError("Enter whole temperatures from −40 to 60°C with the low limit below the high limit.")
     sensors = settings["sensors"]
-    if (not isinstance(sensors, list) or not 1 <= len(sensors) <= 8
+    if (not isinstance(sensors, list) or not (0 if allow_empty and not settings["temperature"] else 1) <= len(sensors) <= 8
             or any(type(sensor) is not str or sensor not in known_sensors for sensor in sensors)
             or len(set(sensors)) != len(sensors)):
         raise ValueError("Select one to eight available or previously saved temperature sensors.")

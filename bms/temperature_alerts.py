@@ -23,7 +23,7 @@ class TemperatureAlerts:
                              user["id"], asset["id"])
         if row:
             return json.loads(row["settings"]), json.loads(row["active"])
-        return dict(alerts.DEFAULTS), {}
+        return {**alerts.DEFAULTS, "sensors": []}, {}
 
     def sources(self, user, adapter, now):
         sensors = adapter.relay.sensor_catalog(adapter.relay.online(now))
@@ -36,17 +36,19 @@ class TemperatureAlerts:
     def view(self, user, asset, adapter):
         settings, active = self.saved(user, asset)
         sensors = self.sources(user, adapter, time.monotonic())
-        sensors[INDOOR] = {"name": alerts.INDOOR_NAME}
         visible = [event for rule, event in active.items()
                    if ":asset:" not in rule or rule.split(":", 1)[1] in sensors]
-        return {"settings": settings, "active": visible,
+        return {"settings": {**settings, "sensors": [key for key in settings["sensors"] if key != INDOOR]}, "active": visible,
                 "sensors": [{"id": key, "name": value["name"]} for key, value in sensors.items()]}
 
     def save(self, user, asset, adapter, submitted):
         previous, _ = self.saved(user, asset)
-        known = set(self.sources(user, adapter, time.monotonic())) | set(previous["sensors"]) | {INDOOR}
+        known = set(self.sources(user, adapter, time.monotonic())) | set(previous["sensors"])
         rules = {**submitted, "esp_offline": False, "pump_offline": False}
-        settings = alerts.validate(rules, known)
+        # Keep existing inlet rules while editing the visible external sensor choices.
+        if INDOOR in previous["sensors"] and isinstance(rules.get("sensors"), list) and INDOOR not in rules["sensors"]:
+            rules["sensors"] = [*rules["sensors"], INDOOR]
+        settings = alerts.validate(rules, known, allow_empty=True)
         if settings == previous:
             return
         key = (user["id"], asset["id"])
