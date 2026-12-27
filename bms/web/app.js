@@ -5,7 +5,7 @@ const notice = document.querySelector("#notice");
 let portal, account, data, section, tab, noticeTimer, editingEntity, layoutSaving = false;
 const sections = {
   user: {"Dashboard": ["Overview", "Widgets"], "Equipment": ["All equipment", "By space"],
-         "Scheduling": ["Heat pump schedules"], "Alerts": ["Temperature alerts"]},
+         "Scheduling": ["Heat pump heating schedules"], "Alerts": ["Temperature alerts"]},
   admin: {"System": ["Overview", "Command log"], "Properties": ["Entities", "Assign assets"],
           "Equipment": ["Assets", "Device tokens", "District heating"], "Accounts": ["Users", "Permissions"],
           "System Settings": ["System Settings", "Multi-Factor Authentication"], "Local Certificates": ["Local Certificates"]}
@@ -386,14 +386,35 @@ function boxFor(item, index) {
   return item.position || {x: index % 3 * 4, y: Math.floor(index / 3) * 2, w: 4, h: 2};
 }
 
-function fitsBox(box, ignoreId) {
+function boxesOverlap(a, b) {
+  return a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+}
+
+function inDashboard(box) {
   const {x, y, w, h} = box;
-  return x >= 0 && y >= 0 && w >= 2 && h >= 1 && h <= 12 && x + w <= dashboardColumns && y + h <= dashboardRows
-    && !data.layout.some((item, index) => {
-      const other = boxFor(item, index);
-      return item.id !== ignoreId && x < other.x + other.w && other.x < x + w
-        && y < other.y + other.h && other.y < y + h;
-    });
+  return x >= 0 && y >= 0 && w >= 2 && h >= 1 && h <= 12 && x + w <= dashboardColumns && y + h <= dashboardRows;
+}
+
+function fitsBox(box, ignoreId) {
+  return inDashboard(box)
+    && !data.layout.some((item, index) => item.id !== ignoreId && boxesOverlap(box, boxFor(item, index)));
+}
+
+function shiftWidgets(candidate, targets) {
+  if (!inDashboard(candidate)) return null;
+  const occupied = [candidate];
+  const changes = new Map();
+  for (const {card, position} of targets) {
+    let box = position;
+    while (!inDashboard(box) || occupied.some(other => boxesOverlap(box, other))) {
+      if (box.x + box.w < dashboardColumns) box = {...box, x: box.x + 1};
+      else box = {...box, x: 0, y: box.y + 1};
+      if (box.y + box.h > dashboardRows) return null;
+    }
+    occupied.push(box);
+    if (box !== position) changes.set(card, box);
+  }
+  return changes;
 }
 
 function nextPosition(widget) {
@@ -505,7 +526,7 @@ function widgetHandle(card, item, position, resize, title) {
     handle.suppressClick = false;
   }, resize ? "widget-handle resize-handle" : "widget-handle move-handle");
   handle.setAttribute("aria-label", (resize ? "Resize " : "Move ") + title);
-  handle.title = resize ? "Drag this corner to resize" : "Drag this title to move";
+  handle.title = resize ? "Drag this corner to resize" : "Drag this title to move or swap";
   handle.addEventListener("pointerdown", start => {
     if (start.button !== 0 || !start.isPrimary || layoutSaving) return;
     const grid = card.parentElement;
@@ -513,8 +534,16 @@ function widgetHandle(card, item, position, resize, title) {
     const column = (grid.clientWidth + gap) / dashboardColumns;
     const row = parseFloat(getComputedStyle(grid).gridAutoRows) + gap;
     if (!Number.isFinite(row)) return;
+    const origin = grid.getBoundingClientRect();
     const scrollY = window.scrollY;
-    let candidate = position;
+    const targets = resize ? [] : [...grid.children]
+      .filter(other => other !== card && other.dataset.widget)
+      .map(other => {
+        const index = data.layout.findIndex(entry => entry.id === other.dataset.widget);
+        return {card: other, position: boxFor(data.layout[index], index)};
+      }).sort((a, b) => a.position.y - b.position.y || a.position.x - b.position.x);
+    let changes = new Map();
+    let valid = true;
     let dragged = false;
     handle.setPointerCapture(start.pointerId);
     const move = event => {
@@ -524,9 +553,25 @@ function widgetHandle(card, item, position, resize, title) {
       if (!dragged && !dx && !dy) return;
       dragged = true;
       card.classList.add("widget-dragging");
-      candidate = resize ? {...position, w: position.w + dx, h: position.h + dy}
+      const candidate = resize ? {...position, w: position.w + dx, h: position.h + dy}
         : {...position, x: position.x + dx, y: position.y + dy};
-      if (fitsBox(candidate, item.id)) placeWidget(card, candidate);
+      for (const target of targets) {
+        if (changes.has(target.card)) placeWidget(target.card, target.position);
+      }
+      const pointer = {x: (event.clientX - origin.left) / column,
+        y: (event.clientY - origin.top + window.scrollY - scrollY) / row};
+      const target = targets.find(({position: box}) =>
+        pointer.x >= box.x && pointer.x < box.x + box.w - gap / column &&
+        pointer.y >= box.y && pointer.y < box.y + box.h - gap / row);
+      const moves = target ? new Map([[target.card, position]])
+        : resize ? (fitsBox(candidate, item.id) ? new Map() : null)
+        : shiftWidgets(candidate, targets);
+      valid = moves !== null;
+      changes = moves ?? new Map();
+      const destination = target?.position ?? candidate;
+      if (valid && (dx || dy || target)) changes.set(card, destination);
+      if (!changes.has(card)) placeWidget(card, position);
+      for (const [other, box] of changes) placeWidget(other, box);
     };
     const finish = async event => {
       if (event.pointerId !== start.pointerId) return;
@@ -538,12 +583,19 @@ function widgetHandle(card, item, position, resize, title) {
       if (!dragged) return;
       try {
         if (event.type !== "pointerup") return;
-        if (!fitsBox(candidate, item.id)) throw new Error("Choose an open area on the dashboard.");
-        await updateWidget(item.id, {position: candidate});
+        if (!valid) throw new Error("There is not enough room at that position on the dashboard.");
+        if (changes.size) {
+          const positions = new Map([...changes].map(([other, box]) => [other.dataset.widget, box]));
+          await saveLayout(data.layout.map(entry => positions.has(entry.id)
+            ? {...entry, position: positions.get(entry.id)} : entry));
+        }
       } catch (error) {
         message(error.message);
       } finally {
         placeWidget(card, position);
+        for (const target of targets) {
+          if (changes.has(target.card)) placeWidget(target.card, target.position);
+        }
         setTimeout(() => { handle.suppressClick = false; }, 0);
       }
     };
@@ -639,6 +691,8 @@ function widgetCard(item, index) {
   const separator = widget?.source === "separator";
   const price = market ? data.prices[item.market] : null;
   const amount = market ? price?.amount : asset?.status[widget?.metric];
+  const reading = typeof amount === "number" ? amount.toFixed(widget.decimals) + " " + widget.unit
+    : typeof amount === "string" ? amount : "—";
   const source = market ? data.markets[item.market] || "Choose a market"
     : asset?.name || (item.asset ? "Asset unavailable" : "Choose an asset");
   const detail = price?.status === "loading" ? "Loading market price…"
@@ -658,7 +712,7 @@ function widgetCard(item, index) {
     : h("div", {class: "widget-content"},
     h("p", {class: "muted widget-source"}, source),
     !market || item.show_current !== false
-      ? h("div", {class: "reading"}, typeof amount === "number" ? amount.toFixed(widget.decimals) + " " + widget.unit : "—")
+      ? h("div", {class: "reading"}, reading)
       : null,
     detail ? h("small", {class: "muted"}, detail) : null);
   if (editing || !separator) {
@@ -935,6 +989,7 @@ function equipment(asset) {
   const readings = data.widgets.filter(widget => widget.source !== "market" && typeof asset.status[widget.metric] === "number");
   return panel(asset.name, h("p", {class: "muted"}, pathFor(asset.entity_id)),
     h("p", {class: asset.status.online ? "online" : "muted"}, asset.status.online ? "Online" : "Offline"),
+    asset.kind === "panasonic" ? h("p", {}, "Operation mode · " + (asset.status.operation_mode ?? "—")) : null,
     ...readings.map(widget => h("p", {}, widget.label + " · " + asset.status[widget.metric].toFixed(widget.decimals) + " " + widget.unit)),
     asset.status.reduced ? h("p", {}, "Reduced room setpoint enabled.") : null,
     asset.kind === "district" && districtFeedbackStatus(asset.status) ?

@@ -2,7 +2,8 @@ from .panasonic import Relay
 
 TITLE = "Panasonic heat pump"
 KIND = "panasonic"
-METRICS = ("room_c", "set_c")
+METRICS = ("room_c", "set_c", "operation_mode")
+OPERATION_MODES = {0: "Auto", 2: "Dry", 3: "Cool", 4: "Heat", 6: "Fan"}
 CONTROLS = (
     {"key": "temperature", "label": "Set temperature (°C)", "min": 16, "max": 30, "step": 0.5},
     {"key": "power", "label": "Power", "options": {"0": "Off", "1": "On"}},
@@ -42,10 +43,14 @@ class Adapter:
         state = self.relay.status(now)
         target = state.get("target_half_c") or (state["state"][1] if state["state"] else None)
         power = (state["state"][0] & 15) != 0 if state["state"] else None
+        operation_mode = None
+        if power is not None:
+            operation_mode = OPERATION_MODES.get(state["state"][0] >> 4, "Unknown") if power else "Off"
         room = next((sensor["temperature_c"] for sensor in state["room_sensors"]
                      if sensor["slot"] == state["room_reference"] and sensor["temperature_c"] is not None),
                     None)
-        return {**state, "room_c": room, "set_c": target / 2 if target else None, "power_on": power}
+        return {**state, "room_c": room, "set_c": target / 2 if target else None,
+                "power_on": power, "operation_mode": operation_mode}
 
     def schedule_status(self, now):
         self.relay.expire(now)

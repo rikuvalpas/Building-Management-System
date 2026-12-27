@@ -1021,7 +1021,7 @@ class ServerTest(unittest.TestCase):
                                                    "change_mask": protocol.REPORT_ALL})[0], 200)
         self.assertEqual(self.exchange(panasonic, {"probe": True}), (200, {"paired": True}))
         report = {"boot_id": "0000000000000001", "sequence": 1, "change_mask": 7,
-                  "state": [1, 42, 0, 0, 0, 0], "writable": True, "room_c": 20,
+                  "state": [0x41, 42, 0, 0, 0, 0], "writable": True, "room_c": 20,
                   "clock_delay_s": 0, "clock_overdue": False}
         self.assertEqual(self.exchange(panasonic, report), (200, {"change_mask": 0}))
         self.assertEqual(self.exchange(sensor, {"energy_kwh": 12.4})[0], 200)
@@ -1030,6 +1030,8 @@ class ServerTest(unittest.TestCase):
         pump_status = next(asset["status"] for asset in data["assets"] if asset["id"] == ids["panasonic"])
         self.assertIs(pump_status["power_on"], True)
         self.assertEqual(pump_status["set_c"], 21)
+        mode_widget = next(widget for widget in data["widgets"] if widget["id"] == "heat-pump-operation-mode")
+        self.assertEqual(pump_status[mode_widget["metric"]], "Heat")
         self.assertEqual(self.request("user", "/api/command", {"asset": ids["district"], "key": "temperature", "value": {"target_c": 22.5, "nominal_c": 22, "revision": 1}},
                                       cookie=cookie)[0], 403)
         code, queued, _ = self.request("user", "/api/command",

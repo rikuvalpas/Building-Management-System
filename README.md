@@ -7,8 +7,8 @@ One Python service and SQLite database serve two HTTPS hostnames. Users sign in 
 Build the four architecture-independent packages with `python3 packaging/build.py`, or use the packages in `dist/`.
 
 ```sh
-sudo apt install ./dist/bms-server_0.9.3_all.deb ./dist/bms-district_0.9.3_all.deb \
-  ./dist/bms-panasonic_0.9.3_all.deb ./dist/bms-widget-energy_0.9.3_all.deb
+sudo apt install ./dist/bms-server_0.9.4_all.deb ./dist/bms-district_0.9.4_all.deb \
+  ./dist/bms-panasonic_0.9.4_all.deb ./dist/bms-widget-energy_0.9.4_all.deb
 sudo install -d -m 0755 /etc/bms
 sudo install -m 0644 /usr/share/bms/examples/server.env /etc/bms/server.env
 sudoedit /etc/bms/server.env
@@ -96,7 +96,7 @@ An asset has one credentialed cloud endpoint. The server routes each request usi
 
 ## Panasonic scheduling and temperature alerts
 
-Open **Scheduling**, then choose an assigned Panasonic heat pump. Select **Weekly timer** for fixed start and stop times, or **Cheapest hours** to let the ESP32 choose its operating intervals from the controller's configured electricity market. The optional minimum room temperature forces heating below the threshold using the selected controller temperature sources. Firmware that supports it also offers a price override and weekly timer time zone. BMS displays the last confirmed schedule when the ESP32 is offline. Saving requires control access and a writable ESP32 that has reported its schedule. BMS shows pending changes until the controller acknowledges them.
+Open **Scheduling → Heat pump heating schedules**, then choose an assigned Panasonic heat pump. Select **Weekly timer** for fixed start and stop times, or **Cheapest hours** to let the ESP32 choose its operating intervals from the controller's configured electricity market. The optional minimum room temperature forces heating below the threshold using the selected controller temperature sources. Firmware that supports it also offers a price override and weekly timer time zone. BMS displays the last confirmed schedule when the ESP32 is offline. Saving requires control access and a writable ESP32 that has reported its schedule. BMS shows pending changes until the controller acknowledges them.
 
 Open **Alerts** to configure temperature rules for each Panasonic heat pump. Default low and high limits are 10/23 °C for heating, 18/28 °C for cooling, and 5/30 °C for other modes, including dry, fan, off and offline. Select the inlet, configured controller LAN sensors, or room temperature sensor assets you can access. The rule needs an available reading outside the threshold for one minute. BMS displays active alerts and sends email to verified addresses when SMTP is configured. Alert preferences are saved separately for each user and heat pump.
 
@@ -126,11 +126,13 @@ BMS 0.9.2 manages gateway LAN certificates separately from the public web server
 
 In **Dashboard → Widgets**, choose a widget type, optionally enter a name, and select **Create widget**. Use **Configure** on that card to change its name or choose its data source. You can add multiple cards of the same type with different settings.
 
+Add **Heat pump operation mode** and select a Panasonic heat pump to show its reported mode or **Off**. The widget shows a dash when the controller has no current mode reading.
+
 Use **Configure → Appearance** to set or reset each widget’s background and text colors. Add a **Horizontal separator** or **Vertical separator** to divide the dashboard into groups. Separators can be moved and resized like other widgets. Set their line and background colors in **Appearance**.
 
 - **Electricity market price** uses the selected market and shows its current price in euro cents per kWh. Finnish data includes VAT. Choose **Price display** to show a bar chart, a table, or both, then switch between **Today** and **Tomorrow** in the widget. The current interval is highlighted in amber, and **Show current price as a number** controls the separate numeric reading. Times use the selected market’s time zone. The separate **Meter-reported electricity price** widget uses a sensor or meter asset that sends `price_per_kwh` to BMS.
 - Asset widgets list compatible equipment and sensors available to the signed-in user.
-- Choose **Edit layout** on the dashboard, drag cards by their titles, and resize from their lower-right corners. You can also enter the exact column, row, width and height under **Configure**. Cards cannot overlap. On narrow screens they stack in dashboard order. Layout and configuration are saved per account, and widgets saved before 0.3.0 keep their existing sources.
+- Choose **Edit layout** on the dashboard. Drag a card by its title onto another card to swap their positions and sizes. If the dragged card overlaps other cards when you drop it between them, those cards shift right and down to make room. Resize cards from their lower-right corners. You can also enter the exact column, row, width and height under **Configure**. On narrow screens cards stack in dashboard order. Layout and configuration are saved per account, and widgets saved before 0.3.0 keep their existing sources.
 
 Widget packages install a JSON array into `/usr/share/bms/widget-modules/`. Each entry has a unique `id`, a display `label`, a `metric`, a display `unit`, and an integer `decimals` from 0 to 6. Asset definitions can reuse a metric from an equipment type or sensor. A definition with `"source": "market"` uses the built-in electricity market price feed. Restart the service after installing or removing packages.
 
