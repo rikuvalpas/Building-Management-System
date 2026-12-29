@@ -46,11 +46,13 @@ class Adapter:
         operation_mode = None
         if power is not None:
             operation_mode = OPERATION_MODES.get(state["state"][0] >> 4, "Unknown") if power else "Off"
+        schedule = self.relay.schedule_status(now)[1]["settings"]
+        cheapest_hours = schedule["hours"] if schedule and schedule["mode"] == "cheapest" else None
         room = next((sensor["temperature_c"] for sensor in state["room_sensors"]
                      if sensor["slot"] == state["room_reference"] and sensor["temperature_c"] is not None),
                     None)
         return {**state, "room_c": room, "set_c": target / 2 if target else None,
-                "power_on": power, "operation_mode": operation_mode}
+                "power_on": power, "operation_mode": operation_mode, "cheapest_hours": cheapest_hours}
 
     def schedule_status(self, now):
         self.relay.expire(now)

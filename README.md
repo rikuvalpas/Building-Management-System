@@ -7,8 +7,8 @@ One Python service and SQLite database serve two HTTPS hostnames. Users sign in 
 Build the four architecture-independent packages with `python3 packaging/build.py`, or use the packages in `dist/`.
 
 ```sh
-sudo apt install ./dist/bms-server_0.9.4_all.deb ./dist/bms-district_0.9.4_all.deb \
-  ./dist/bms-panasonic_0.9.4_all.deb ./dist/bms-widget-energy_0.9.4_all.deb
+sudo apt install ./dist/bms-server_0.9.5_all.deb ./dist/bms-district_0.9.5_all.deb \
+  ./dist/bms-panasonic_0.9.5_all.deb ./dist/bms-widget-energy_0.9.5_all.deb
 sudo install -d -m 0755 /etc/bms
 sudo install -m 0644 /usr/share/bms/examples/server.env /etc/bms/server.env
 sudoedit /etc/bms/server.env
@@ -132,6 +132,7 @@ Use **Configure → Appearance** to set or reset each widget’s background and 
 
 - **Electricity market price** uses the selected market and shows its current price in euro cents per kWh. Finnish data includes VAT. Choose **Price display** to show a bar chart, a table, or both, then switch between **Today** and **Tomorrow** in the widget. The current interval is highlighted in amber, and **Show current price as a number** controls the separate numeric reading. Times use the selected market’s time zone. The separate **Meter-reported electricity price** widget uses a sensor or meter asset that sends `price_per_kwh` to BMS.
 - Asset widgets list compatible equipment and sensors available to the signed-in user.
+- In the electricity market price widget, choose **Bar chart** or **Bar chart and table** and configure **Cheapest hours on bar chart**. Enter a manual count or use the count from a Panasonic heat pump set to **Cheapest hours**. Green bars mark the cheapest complete hours for the selected market day, ranked by average price when the market publishes quarter-hour prices. The widget uses the schedule’s last confirmed hour count and the widget’s selected market.
 - Choose **Edit layout** on the dashboard. Drag a card by its title onto another card to swap their positions and sizes. If the dragged card overlaps other cards when you drop it between them, those cards shift right and down to make room. Resize cards from their lower-right corners. You can also enter the exact column, row, width and height under **Configure**. On narrow screens cards stack in dashboard order. Layout and configuration are saved per account, and widgets saved before 0.3.0 keep their existing sources.
 
 Widget packages install a JSON array into `/usr/share/bms/widget-modules/`. Each entry has a unique `id`, a display `label`, a `metric`, a display `unit`, and an integer `decimals` from 0 to 6. Asset definitions can reuse a metric from an equipment type or sensor. A definition with `"source": "market"` uses the built-in electricity market price feed. Restart the service after installing or removing packages.

@@ -253,7 +253,7 @@ class ServerTest(unittest.TestCase):
         self.mutate("grant", user=owner, scope="asset", target=ids["panasonic"], role="control")
         token = self.mutate("issue", asset=ids["panasonic"])["token"]
         revision = "1" * 32
-        original = {**preview["defaults"], "timezone": "Europe/Helsinki", "price_limit": None}
+        original = {**preview["defaults"], "mode": "cheapest", "timezone": "Europe/Helsinki", "price_limit": None}
         report = {"boot_id": "0000000000000001", "sequence": 1, "change_mask": 7,
                   "state": [65, 42, 0, 0, 0, 0], "writable": True, "room_c": 20,
                   "clock_delay_s": 0, "clock_overdue": False,
@@ -261,6 +261,14 @@ class ServerTest(unittest.TestCase):
                                          "revision": 1, "names": ["Room", "", "", ""]},
                   "room_sensors": [{"slot": 1, "id": "a" * 12, "temperature_c": 22.5, "humidity_pct": 45}],
                   "schedule": {"settings": original, "revision": revision, "desired": None, "minimum_active": False}}
+        self.assertEqual(self.exchange(token, report), (200, {"change_mask": 0}))
+        def display_hours():
+            assets = self.request("user", "/api/data", cookie=cookie)[1]["assets"]
+            return next(asset["status"]["cheapest_hours"] for asset in assets if asset["id"] == ids["panasonic"])
+
+        self.assertEqual(display_hours(), original["hours"])
+        self.server.state.adapters.clear()
+        self.assertEqual(display_hours(), original["hours"])
         self.assertEqual(self.exchange(token, report), (200, {"change_mask": 0}))
         proposal = {**original, "mode": "timer", "start": "22:00", "stop": "06:00",
                     "weekdays": [0, 2], "minimum_c": 8.5, "minimum_sensors": ["lan1"]}
@@ -281,6 +289,7 @@ class ServerTest(unittest.TestCase):
         confirmed = self.request("user", path, cookie=cookie)[1]
         self.assertEqual(confirmed["update"]["result"], "saved")
         self.assertEqual(confirmed["settings"], proposal)
+        self.assertIsNone(display_hours())
         self.server.state.adapters.clear()
         offline = self.request("user", path, cookie=cookie)[1]
         self.assertFalse(offline["live"])
@@ -330,7 +339,8 @@ class ServerTest(unittest.TestCase):
             self.assertEqual(self.request("user", path, cookie=cookie)[1]["active"], [])
 
     def test_named_market_widgets_and_layout_validation(self):
-        self.create_user("resident")
+        ids = self.setup_assets()
+        resident = self.create_user("resident")
         cookie = self.login("user", "resident")
         previous = self.request("user", "/api/data", cookie=cookie)[1]
         self.assertEqual(previous["assets"], [])
@@ -347,7 +357,13 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(save([{**market_widget, "position": {"x": 10, "y": 0, "w": 4, "h": 1}}]), 400)
         self.assertEqual(save([market_widget, {**market_widget, "id": "overlap"}]), 400)
         self.assertEqual(save([{**market_widget, "market": "FI", "display": "unknown"}]), 400)
-        configured = {**market_widget, "market": "FI", "display": "both", "show_current": False}
+        configured = {**market_widget, "market": "FI", "display": "both", "show_current": False,
+                      "cheapest": {"hours": 8}}
+        self.assertEqual(save([{**configured, "cheapest": {"hours": True}}]), 400)
+        linked = {**configured, "cheapest": {"asset": ids["panasonic"]}}
+        self.assertEqual(save([linked]), 403)
+        self.mutate("grant", user=resident, scope="asset", target=ids["panasonic"], role="view")
+        self.assertEqual(save([linked]), 200)
         with patch.object(server, "MarketPrices") as feed:
             feed.return_value.current.return_value = {"amount": -1.25, "status": "ready"}
             forecast = {"days": [{"date": "2026-12-09"}, {"date": "2026-12-10"}]}

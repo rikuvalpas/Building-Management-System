@@ -442,7 +442,7 @@ class State:
         for index, item in enumerate(layout):
             require(isinstance(item, dict) and {"id", "widget"} <= item.keys() and
                     item.keys() <= {"id", "widget", "name", "asset", "market", "position", "display", "show_current",
-                                    "background_color", "text_color"} and
+                                    "background_color", "text_color", "cheapest"} and
                     all(isinstance(item[key], str) and 0 < len(item[key]) <= 120 for key in ("id", "widget")),
                     "Invalid widget")
             item = dict(item)
@@ -471,6 +471,27 @@ class State:
             if "display" in item:
                 require(source == "market" and item["display"] in ("spot", "chart", "table", "both"),
                         "Select a supported price display")
+            if "cheapest" in item:
+                cheapest = item["cheapest"]
+                require(source == "market", "Cheapest hours require a market price widget")
+                if cheapest is None:
+                    item.pop("cheapest")
+                else:
+                    require(isinstance(cheapest, dict) and set(cheapest) in ({"hours"}, {"asset"}),
+                            "Choose a manual hour count or a schedule asset")
+                    if "hours" in cheapest:
+                        require(type(cheapest["hours"]) is int and 1 <= cheapest["hours"] <= 25,
+                                "Choose 1 to 25 whole hours")
+                    else:
+                        schedule_asset_id = cheapest["asset"]
+                        require(isinstance(schedule_asset_id, str) and 0 < len(schedule_asset_id) <= 120,
+                                "Invalid schedule asset")
+                        if not unchanged or cheapest != prior.get("cheapest"):
+                            schedule_asset = self.find("assets", schedule_asset_id)
+                            require(schedule_asset and self.permission(user, schedule_asset["entity_id"], schedule_asset_id),
+                                    "Schedule asset not available", 403)
+                            require(schedule_asset["kind"] == "panasonic" and "panasonic" in self.modules,
+                                    "Choose an asset that supports cheapest-hour scheduling")
             if source == "separator":
                 require(not asset_id and not market, "Separators do not use a data source")
             elif source == "market":

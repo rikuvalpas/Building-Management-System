@@ -474,6 +474,25 @@ function configureWidget(item) {
   const display = select("display", [["spot", "Current price"], ["chart", "Bar chart"],
     ["table", "Table"], ["both", "Bar chart and table"]]);
   display.value = item.display || "spot";
+  const cheapestMode = select("cheapest_mode", [["off", "Off"], ["manual", "Manual hour count"],
+    ["asset", "Use an asset’s schedule"]]);
+  cheapestMode.value = item.cheapest?.asset ? "asset" : item.cheapest?.hours ? "manual" : "off";
+  const scheduleChoices = options(data.assets.filter(asset => asset.kind === "panasonic" &&
+    "cheapest_hours" in asset.status), asset => asset.name + " · " + pathFor(asset.entity_id));
+  if (item.cheapest?.asset && !scheduleChoices.some(([id]) => id === item.cheapest.asset)) {
+    scheduleChoices.push([item.cheapest.asset, "Current schedule asset unavailable"]);
+  }
+  const scheduleAsset = select("cheapest_asset", scheduleChoices);
+  scheduleAsset.value = item.cheapest?.asset || "";
+  const hourCount = input("cheapest_hours", "number", {min: 1, max: 25, step: 1, value: item.cheapest?.hours ?? 8});
+  const manualHours = field("Hours per day", hourCount);
+  const assetHours = field("Schedule asset", scheduleAsset);
+  function showCheapestSource() {
+    manualHours.hidden = hourCount.disabled = cheapestMode.value !== "manual";
+    assetHours.hidden = scheduleAsset.disabled = cheapestMode.value !== "asset";
+  }
+  cheapestMode.addEventListener("change", showCheapestSource);
+  showCheapestSource();
   function colorSetting(key, text, fallback) {
     const picker = input(key, "color", {value: item[key] || fallback, disabled: !item[key]});
     const custom = input(key + "_custom", "checkbox", {required: false, checked: Boolean(item[key])});
@@ -493,6 +512,8 @@ function configureWidget(item) {
     definition && market ? h("label", {class: "check-label"},
       input("show_current", "checkbox", {required: false, checked: item.show_current !== false}),
       "Show current price as a number") : null,
+    definition && market ? h("fieldset", {class: "widget-geometry"}, h("legend", {}, "Cheapest hours on bar chart"),
+      field("Hour count source", cheapestMode), manualHours, assetHours) : null,
     appearance, positions, h("p", {role: "alert", class: "widget-error"})
   ], "Save widget", async values => {
     const {column, row, width, height, name} = values;
@@ -504,6 +525,8 @@ function configureWidget(item) {
     if (definition && market) {
       changes.show_current = values.show_current === "on";
       changes.display = !changes.show_current && values.display === "spot" ? "both" : values.display;
+      changes.cheapest = values.cheapest_mode === "manual" ? {hours: Number(values.cheapest_hours)}
+        : values.cheapest_mode === "asset" ? {asset: values.cheapest_asset} : null;
     }
     await updateWidget(item.id, changes);
     dialog.remove();
@@ -606,7 +629,23 @@ function widgetHandle(card, item, position, resize, title) {
   return handle;
 }
 
-function priceChart(rows, formatTime, resolution, timestamp) {
+function cheapestPriceHours(rows, resolution, count) {
+  const hours = new Map();
+  for (const [stamp, price] of rows) {
+    if (!Number.isFinite(price)) continue;
+    const hour = Math.floor(stamp / 3600) * 3600;
+    const samples = hours.get(hour) ?? [];
+    samples.push(price);
+    hours.set(hour, samples);
+  }
+  const ranked = [...hours]
+    .filter(([, prices]) => prices.length === 60 / resolution)
+    .map(([hour, prices]) => [hour, prices.reduce((sum, price) => sum + price, 0) / prices.length])
+    .sort(([hourA, priceA], [hourB, priceB]) => priceA - priceB || hourA - hourB);
+  return new Set(ranked.slice(0, count).map(([hour]) => hour));
+}
+
+function priceChart(rows, formatTime, resolution, timestamp, cheapest) {
   const amounts = rows.map(([, amount]) => amount).filter(Number.isFinite);
   const high = Math.max(1, ...amounts);
   const low = Math.min(0, ...amounts);
@@ -630,8 +669,12 @@ function priceChart(rows, formatTime, resolution, timestamp) {
     const column = h("div", {class: "price-column"});
     const current = stamp <= timestamp && timestamp < stamp + resolution * 60;
     if (Number.isFinite(amount)) {
-      const bar = h("span", {class: "price-bar" + (current ? " current-price-bar" : amount < 0 ? " negative" : ""),
-        title: (current ? "Current interval · " : "") + formatTime(stamp) + " · " + amount.toFixed(2) + " ¢/kWh"});
+      const cheap = cheapest.has(Math.floor(stamp / 3600) * 3600);
+      const bar = h("span", {
+        class: "price-bar" + (amount < 0 ? " negative" : "") + (current ? " current-price-bar" : "") +
+          (cheap ? " cheapest-price-bar" : ""),
+        title: (current ? "Current interval · " : "") + (cheap ? "Cheapest hour · " : "") +
+          formatTime(stamp) + " · " + amount.toFixed(2) + " ¢/kWh"});
       bar.style.bottom = (amount < 0 ? zero + amount / scale * 100 : zero) + "%";
       bar.style.height = Math.abs(amount) / scale * 100 + "%";
       column.append(bar);
@@ -670,7 +713,17 @@ function priceForecast(item, forecast) {
       hour: "2-digit", minute: "2-digit", hourCycle: "h23", timeZoneName: "shortOffset"});
     const time = stamp => localTime.format(stamp * 1000);
     view.replaceChildren(h("p", {class: "muted"}, selected.date + " · " + forecast.resolution + " min · ¢/kWh"));
-    if (item.display !== "table") view.append(priceChart(rows, time, forecast.resolution, forecast.timestamp ?? Date.now() / 1000));
+    if (item.display !== "table") {
+      const asset = data.assets.find(entry => entry.id === item.cheapest?.asset);
+      const count = item.cheapest?.hours ?? asset?.status.cheapest_hours;
+      const cheapest = count ? cheapestPriceHours(rows, forecast.resolution, count) : new Set();
+      view.append(priceChart(rows, time, forecast.resolution, forecast.timestamp ?? Date.now() / 1000, cheapest));
+      if (item.cheapest) {
+        const label = cheapest.size ? "Cheapest hours (green) · " + cheapest.size + " of " + count
+          : count ? "No complete hours to highlight." : "Cheapest-hour schedule unavailable.";
+        view.append(h("p", {class: "price-legend"}, label));
+      }
+    }
     if (item.display !== "chart") view.append(table(["Market time", "¢/kWh"],
       rows.map(([stamp, value]) => [tableTime.format(stamp * 1000), Number.isFinite(value) ? value.toFixed(2) : "—"]),
       "No prices for the selected day."));
