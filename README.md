@@ -7,8 +7,8 @@ One Python service and SQLite database serve two HTTPS hostnames. Users sign in 
 Build the four architecture-independent packages with `python3 packaging/build.py`, or use the packages in `dist/`.
 
 ```sh
-sudo apt install ./dist/bms-server_0.9.5_all.deb ./dist/bms-district_0.9.5_all.deb \
-  ./dist/bms-panasonic_0.9.5_all.deb ./dist/bms-widget-energy_0.9.5_all.deb
+sudo apt install ./dist/bms-server_0.9.6_all.deb ./dist/bms-district_0.9.6_all.deb \
+  ./dist/bms-panasonic_0.9.6_all.deb ./dist/bms-widget-energy_0.9.6_all.deb
 sudo install -d -m 0755 /etc/bms
 sudo install -m 0644 /usr/share/bms/examples/server.env /etc/bms/server.env
 sudoedit /etc/bms/server.env
@@ -93,6 +93,8 @@ Install the relevant equipment package, then restart `bms` to load it. In **Equi
 - **Sensors and meters** use the same URL and bearer token with a flat JSON object. Supported fields are `room_c`, `outside_c`, `energy_kwh`, and `price_per_kwh`. A report replaces the previous sample. Choose a consistent currency and interval for the supplying integration. Energy widgets display supplied readings and prices.
 
 An asset has one credentialed cloud endpoint. The server routes each request using the credential's registered asset. Moving an asset between spaces preserves the endpoint and credential. Controller state, in-flight commands, and report baselines are held in memory. Devices resynchronize after service restarts. Account data, tokens, permissions, widget layouts, last sensor samples, and queued-command audit entries are stored in SQLite.
+
+On the **User Portal → Equipment** page, open the district heating asset’s **Reduced mode** box. Users with control access can switch the mode on or off. The box shows the state confirmed by the gateway. Set the reduced temperature on the Siemens heating controller.
 
 ## Panasonic scheduling and temperature alerts
 

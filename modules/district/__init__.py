@@ -47,6 +47,10 @@ class Adapter:
                 "ble_sensors": self.relay.recent_ble(now)}
 
     def command(self, key, value, now):
+        if key == "reduced":
+            if not isinstance(value, dict) or set(value) != {"reduced", "revision"}:
+                return 400, {"error": "Select an on or off setting with the current gateway revision."}
+            return self.configure(value, now)
         if key == "offset":
             # Older equipment pages send a relative adjustment in half-degree steps.
             return self.relay.enqueue({"offset": value, "revision": self.relay.telemetry.get("revision")}, now)

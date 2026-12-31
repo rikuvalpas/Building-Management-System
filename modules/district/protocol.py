@@ -130,7 +130,7 @@ class Relay:
         elif absolute and "nominal_c" not in body:
             return 409, {"error": "Update or reconnect the gateway to save an absolute room target."}
         elif self.telemetry.get("reduced") and (absolute or set(body) in ({"offset"}, {"feedback"})):
-            return 409, {"error": "The administrator enabled reduced room setpoint. Normal heating controls are disabled."}
+            return 409, {"error": "Reduced mode is enabled. Turn it off to adjust the normal heating controls."}
         elif set(body) == {"feedback"} and type(body["feedback"]) is bool:
             if type(self.telemetry.get("feedback")) is not bool:
                 return 409, {"error": "The gateway does not report room feedback mode."}

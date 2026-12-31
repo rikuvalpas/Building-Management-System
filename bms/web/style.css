@@ -142,6 +142,8 @@ td,th{padding:10px;border-bottom:1px solid var(--line);white-space:nowrap}
 .temperature-choice:hover{background:#e4effd}
 .temperature-choice[aria-pressed=true]{background:#145bb5;color:white;font-weight:700}
 .power-control{margin-block:14px 0}
+.reduced-mode-settings{border:1px solid var(--line);border-radius:8px;margin-block:12px;padding:10px}
+.reduced-mode-settings legend{font-weight:600}
 .power-switch{position:relative;min-width:78px;min-height:34px;padding:4px 8px 4px 33px;border:1px solid #afbfce;border-radius:999px;background:#e4eaf0;color:#172b48;text-align:right;font-weight:650}
 .power-switch::before{position:absolute;content:"";width:20px;height:20px;left:6px;top:6px;border-radius:50%;background:white;border:1px solid #afbfce}
 .power-switch[aria-checked=true]{background:#145bb5;color:white;border-color:#145bb5;text-align:left;padding:4px 33px 4px 8px}

@@ -907,6 +907,27 @@ class ServerTest(unittest.TestCase):
         self.assertTrue(status["reduced"])
         self.assertEqual(status["ble_sensors"], [])
 
+        for revision, enabled in ((4, False), (5, True)):
+            command = {"asset": ids["district"], "key": "reduced",
+                       "value": {"revision": revision, "reduced": enabled}}
+            code, accepted, _ = self.request("user", "/api/command", command, cookie=cookie)
+            self.assertEqual(code, 202, accepted)
+            queued = self.request("user", "/api/data", cookie=cookie)[1]["assets"][0]["status"]
+            self.assertIs(queued["reduced"], not enabled)
+            self.assertEqual(queued["command"]["result"], "queued")
+            sequence = 9 + (revision - 4) * 2
+            _, response = self.exchange(token, {**envelope, "sequence": sequence, "change_mask": 0})
+            self.assertEqual(response["command"], {"id": accepted["id"], "revision": revision, "reduced": enabled})
+            report.update(revision=revision + 1, reduced=enabled, ack=accepted["id"])
+            self.assertEqual(self.exchange(token, {**envelope, **report, "sequence": sequence + 1,
+                                                   "change_mask": protocol.REPORT_ALL})[0], 200)
+            confirmed = self.request("user", "/api/data", cookie=cookie)[1]["assets"][0]["status"]
+            self.assertIs(confirmed["reduced"], enabled)
+            self.assertEqual(confirmed["command"]["result"], "gateway accepted")
+
+        self.mutate("grant", user=resident, scope="asset", target=ids["district"], role="view")
+        self.assertEqual(self.request("user", "/api/command", command, cookie=cookie)[0], 403)
+
     def test_district_ble_room_slot_lifecycle(self):
         ids = self.setup_assets()
         asset = ids["district"]

@@ -1013,6 +1013,26 @@ function temperatureRoller(asset, control, pending) {
   return controls;
 }
 
+function reducedModeSettings(asset, pending) {
+  const {reduced, online, revision} = asset.status;
+  const known = typeof reduced === "boolean";
+  const toggle = button(known ? (reduced ? "On" : "Off") : "Unavailable", async () => {
+    toggle.disabled = true;
+    try { await sendEquipmentCommand(asset, "reduced", {reduced: !reduced, revision}); }
+    catch (error) {
+      message(error.message);
+      toggle.disabled = false;
+    }
+  }, "power-switch");
+  toggle.setAttribute("role", "switch");
+  toggle.setAttribute("aria-label", asset.name + " reduced mode");
+  toggle.setAttribute("aria-checked", String(reduced === true));
+  toggle.disabled = pending || !known || !online || !Number.isInteger(revision);
+  return h("fieldset", {class: "reduced-mode-settings"}, h("legend", {}, "Reduced mode"),
+    asset.control && known ? toggle : h("p", {}, known ? (reduced ? "On" : "Off") : "Setting unavailable"),
+    h("p", {class: "muted"}, "Set the reduced temperature on the Siemens heating controller."));
+}
+
 function equipment(asset) {
   const pending = ["queued", "delivered"].includes(asset.status.command?.result);
   const controls = asset.control && asset.status.writable ? asset.controls.map(control => {
@@ -1044,10 +1064,11 @@ function equipment(asset) {
     h("p", {class: asset.status.online ? "online" : "muted"}, asset.status.online ? "Online" : "Offline"),
     asset.kind === "panasonic" ? h("p", {}, "Operation mode · " + (asset.status.operation_mode ?? "—")) : null,
     ...readings.map(widget => h("p", {}, widget.label + " · " + asset.status[widget.metric].toFixed(widget.decimals) + " " + widget.unit)),
-    asset.status.reduced ? h("p", {}, "Reduced room setpoint enabled.") : null,
+    asset.kind === "district" ? reducedModeSettings(asset, pending) : null,
     asset.kind === "district" && districtFeedbackStatus(asset.status) ?
       h("p", {}, districtFeedbackStatus(asset.status)) : null,
-    asset.status.command ? h("p", {}, "Last command · " + asset.status.command.result) : null,
+    asset.status.command ? h("p", {role: "status"},
+      asset.status.command.error || "Last command · " + asset.status.command.result) : null,
     ...controls,
     asset.status.ble_sensors?.length ? h("section", {}, h("h3", {}, "BLE sensors"),
       table(["Sensor", "Temperature", "Humidity", "Age"], asset.status.ble_sensors.map(sensor =>
